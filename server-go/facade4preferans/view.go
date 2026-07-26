@@ -18,13 +18,6 @@ func viewFor(record GameRecord, viewerUserID string) (View, error) {
 	lifecycle := effectiveLifecycle(record)
 	reservationStatus := effectiveReservationStatus(record)
 	settlementStatus := effectiveSettlementStatus(record)
-	economyWarning := record.ReservationError
-	if record.SettlementError != "" {
-		if economyWarning != "" {
-			economyWarning += " "
-		}
-		economyWarning += record.SettlementError
-	}
 	view := View{
 		GameID:            record.ID,
 		HostUserID:        record.HostUserID,
@@ -39,7 +32,7 @@ func viewFor(record GameRecord, viewerUserID string) (View, error) {
 		SettlementStatus:  settlementStatus,
 		LobbyExpiresAt:    record.LobbyExpiresAt,
 		CloseReason:       record.CloseReason,
-		EconomyWarning:    economyWarning,
+		EconomyWarning:    economyWarningFor(record, reservationStatus),
 		PoolTarget:        engine.PoolTarget,
 		PointsPerCoin:     record.PointsPerCoin,
 		StakeCoins:        record.StakeCoins,
@@ -128,6 +121,40 @@ func viewFor(record GameRecord, viewerUserID string) (View, error) {
 		}
 	}
 	return view, nil
+}
+
+// economyWarningFor translates internal recovery diagnostics into stable,
+// player-facing copy. ReservationError and SettlementError intentionally retain
+// their full technical detail in storage for operators, but those details must
+// never leak into a Telegram game card.
+func economyWarningFor(record GameRecord, reservationStatus ReservationStatus) string {
+	var warnings []string
+	if record.ReservationError != "" {
+		switch reservationStatus {
+		case ReservationReserving:
+			warnings = append(warnings,
+				"Stake setup needs attention. It is safe to retry; completed reservations stay protected.")
+		case ReservationReserved:
+			if record.Started {
+				warnings = append(warnings,
+					"Stakes are reserved. A background game task is delayed; it is safe to retry.")
+			} else {
+				warnings = append(warnings,
+					"Stakes are reserved, but the game has not started yet. The host can retry or cancel for a refund.")
+			}
+		case ReservationRefunding:
+			warnings = append(warnings,
+				"Coin refunds are still being processed. It is safe to retry.")
+		default:
+			warnings = append(warnings,
+				"Automatic lobby maintenance is delayed. You can continue or cancel the lobby.")
+		}
+	}
+	if record.SettlementError != "" {
+		warnings = append(warnings,
+			"The result is saved, but coin payouts are still being processed. It is safe to retry.")
+	}
+	return strings.Join(warnings, " ")
 }
 
 func visibleHandViews(record GameRecord, viewerSeat int) []VisibleHandView {
