@@ -1,11 +1,11 @@
-chatwright.dev/runtime v0.5.0 h1:um4rSb2j8WWwoyjAh3UcA1Pu9ohxpBQVa/2h995RlpU=
-chatwright.dev/runtime v0.5.0/go.mod h1:taLlZUmXhzLPcViV/SfY35236ATw7xYQtm7ihxSWRZ8=
-github.com/bots-go-framework/bots-api-telegram v0.15.0 h1:JmZvTLSYgciTjxF/my7hvFaZxf4CLLxzzTeB5TtHquQ=
-github.com/bots-go-framework/bots-api-telegram v0.15.0/go.mod h1:39UsWl1UWzNTsRMFkWMOCsUyRN8PpUfgR4S942T5Sr0=
+chatwright.dev/runtime v0.5.1 h1:TUmWgJRCGR43SlOOw4qBPhpRbzpUBruh29VlL28TZxE=
+chatwright.dev/runtime v0.5.1/go.mod h1:j0hPWEbq/3WM16eoG+bZrfBZ9COBeaBqytyiaUHgHsQ=
+github.com/bots-go-framework/bots-api-telegram v0.15.5 h1:CfLOIKkKSKzK1tOPsdDtyWhi41aLvdlsAFET7uR3V3Y=
+github.com/bots-go-framework/bots-api-telegram v0.15.5/go.mod h1:51ny2qWsSh9wz5fu0yytw/rd9N6f9h7tGn1il4rPeh8=
 github.com/bots-go-framework/bots-api-whatsapp v0.3.1 h1:yzMFz4wdWwDf3hi1rQ7uloiTiajt49YGYYmbzgDUjVQ=
 github.com/bots-go-framework/bots-api-whatsapp v0.3.1/go.mod h1:Xy6RhbX7z1F6Nc2nGIitzbSxScjNvBrS93nu7ZhLpOA=
-github.com/bots-go-framework/bots-go-core v0.2.5 h1:Uv9zb23yHJY/GnfEF6ocucAmfS12pwFHiig29ZoSqME=
-github.com/bots-go-framework/bots-go-core v0.2.5/go.mod h1:O/J3Q4HhTpbsbCL87Zhlf1BPtvfVp9UcfBWsc8D8ghw=
+github.com/bots-go-framework/bots-go-core v0.2.6 h1:OnDcCNXWLhZAiK9kvwfHOi1wnI6P13r9Qp5q295T4So=
+github.com/bots-go-framework/bots-go-core v0.2.6/go.mod h1:O/J3Q4HhTpbsbCL87Zhlf1BPtvfVp9UcfBWsc8D8ghw=
 github.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=
 github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
 github.com/pmezard/go-difflib v1.0.0 h1:4DBwDE0NGyQoBHbLQYPwSUPoCMWR5BEzIk/f1lZbAQM=
