@@ -11,9 +11,81 @@ cross-runtime status.
 | CW-PREF-003 | Fixed and E2E-verified | The high-level scenario API could click only an advertised action; it could not submit a deliberately stale or illegal callback ID to a known message. | The black-box suite could not prove server recovery from forged/stale game moves, even though facade tests covered validation. | Added the explicitly developer-only `Chat.SubmitCallback` (Go) and `Chat.submitCallback` (TypeScript) verbs with exact message targeting and parity tests. Actor-facing click validation remains strict. The Preferans suite now submits a forged callback and verifies recovery on the same game card. |
 | CW-PREF-004 | Fixed, cross-runtime, and E2E-verified | The Go emulator discarded a successful webhook response body even when it contained Telegram's inline Bot API method request. TypeScript likewise had no implemented HTTP webhook-response seam, so its codec parity alone could not exercise this Telegram transport behaviour. | SneatBot returned `/games` via the latency-saving inline webhook path, so Chatwright saw a successful webhook but no bot message and the journey stopped at onboarding. | Go now recognises JSON and form-encoded inline method responses and runs them through the same Bot API handlers used by ordinary requests. TypeScript's `HttpTransport` now posts updates to the bot webhook, recognises the same two response encodings, and normalises the inline method to a regular `BotCall`, which `Session` executes through the same codec/journal path as iframe calls. Mirrored transport tests cover both encodings; the real Sneat-Go `/games` journey exercises Go's JSON path. |
 | CW-PREF-005 | Fixed locally | Go webhook-delivery failures reported only the HTTP status and discarded the response body. | A host-side 400/500 surfaced as an opaque Chatwright failure, hiding actionable framework or datastore diagnostics during E2E runs. | Delivery errors now include a bounded response-body detail while preserving the status. |
+| CW-PREF-006 | Production hotfixed; runtime parity validated | The Go Bot API framework accepted any non-empty `date_time_format`, including `"relative"`, and its serialization test used that invalid value. Chatwright's Go and TypeScript Telegram emulators also accepted it because they projected rich text without recursively validating Telegram's wire contract. Production Telegram rejected the same request. | Preferans unit and E2E tests passed while Telegram refused to deliver lobby and table cards containing the expiry or move deadline, blocking the single-card game flow. | SneatBot now emits Telegram's `"r"` relative-time code. Both Chatwright runtimes recursively validate rich text for `sendRichMessage`, `sendRichMessageDraft`, and rich `editMessageText`, including required-field presence and zero values. See the retrospective and prevention checklist below. |
 
 Do not mark an item resolved until both runtimes pass the same conformance
 fixture and this Preferans suite exercises the capability.
+
+## CW-PREF-006 retrospective: production rejected a green build
+
+Telegram's `RichTextDateTime` wire contract is more precise than its
+human-readable format names:
+
+- `date_time_format` is required, but an explicitly present empty string is
+  valid; otherwise it must match `r|w?[dD]?[tT]?`. Relative time is `"r"`, not
+  `"relative"`.
+- `unix_time` is required and integer zero is valid.
+- Required zero values must remain present on the wire. A plain Go value with
+  `omitempty` cannot distinguish “missing” from an explicitly supplied `""` or
+  `0`.
+
+The incident crossed three validation layers. The framework validator checked
+only that the format was non-empty, a framework JSON round-trip test
+accidentally made `"relative"` look canonical, and both Chatwright runtimes
+flattened nested rich text without validating it. Consequently the renderer's
+own `Validate()` call and the full emulator-backed journey were green, but the
+real Bot API returned:
+
+`Bad Request: can't parse InputRichBlock: Invalid date-time format specified`
+
+The production renderer was corrected to emit `"r"`. Runtime-go and runtime-ts
+now apply equivalent recursive validation to block text, summaries, captions,
+credits, table cells, list items, and nested blocks. Their mirrored conformance
+cases accept `"r"` and an explicitly present `date_time_format: ""` with
+`unix_time: 0`; they reject `"relative"`, a missing format, and a missing Unix
+time before adding anything to the message journal.
+
+### Live non-deliverable A/B probe
+
+The grammar was isolated without messaging a user. Two requests used the same
+bot token, rich-message payload, and intentionally non-deliverable bot target;
+only `date_time_format` changed:
+
+- `"relative"` failed at parsing with HTTP/API 400:
+  `Bad Request: can't parse InputRichBlock: Invalid date-time format specified`.
+- `"r"` passed rich parsing and reached delivery, where the deliberately
+  impossible target produced HTTP/API 403:
+  `Forbidden: the bot can't send messages to the bot`.
+
+Advancing from parser rejection to the expected delivery rejection proves the
+format change was causal while keeping the probe non-deliverable.
+
+### Prevention checklist
+
+- Derive compact wire grammars, requiredness, and zero-value semantics from the
+  official Bot API contract; do not infer wire values from display names.
+- Use presence-aware wire types for required fields whose valid values include
+  `""`, `0`, or `false`; audit `omitempty` before release.
+- Keep equivalent Go and TypeScript conformance cases for valid boundary
+  values, missing required fields, wrong types, and plausible-but-invalid
+  human-readable values.
+- Traverse every recursive `RichText` location, and exercise
+  `sendRichMessage`, `sendRichMessageDraft`, and rich `editMessageText`.
+- Assert invalid emulator calls return Telegram-shaped errors and never enter
+  the journal.
+- Before deploying a newly added Bot API shape, run a non-deliverable live A/B
+  probe in addition to framework unit tests and Chatwright E2E.
+
+Focused validation:
+
+- runtime-go:
+  `go test -race ./telegram -run TestHandleSendRichMessage_DateTimeFormatConformance`
+  and `go vet ./telegram`
+- runtime-ts:
+  `npm test -- src/telegram/codec.test.ts` and `npm run typecheck`
+- SneatBot renderer:
+  `go test ./extensions/preferans/bot/cmds4preferansbot -run 'TestRender(Lobby|Table)_UsesNative'`
+- all touched repositories: `git diff --check`
 
 Validation on 2026-07-26:
 
