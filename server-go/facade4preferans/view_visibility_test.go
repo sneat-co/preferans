@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sneat-games/preferans/server-go/preferans"
+	"github.com/sneat-co/preferans/server-go/preferans"
 )
 
 func TestOpenWhistViewExposesDefendersButNeverDeclarerToDefense(t *testing.T) {

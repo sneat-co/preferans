@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sneat-games/preferans/server-go/preferans"
+	"github.com/sneat-co/preferans/server-go/preferans"
 )
 
 type Service struct {

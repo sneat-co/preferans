@@ -1,4 +1,4 @@
-module github.com/sneat-games/preferans
+module github.com/sneat-co/preferans
 
 go 1.26.1
 

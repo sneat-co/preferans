@@ -5,7 +5,7 @@ package facade4preferans
 import (
 	"testing"
 
-	"github.com/sneat-games/preferans/server-go/preferans"
+	"github.com/sneat-co/preferans/server-go/preferans"
 )
 
 func TestConservativeAWOLNeverEscalatesContractOrWhistLiability(t *testing.T) {

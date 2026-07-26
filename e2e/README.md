@@ -15,7 +15,7 @@ go test -v ./...
 The harness defaults to the developer checkout layout below and fails clearly
 if a required source repository is absent:
 
-- `~/projects/sneat-games/preferans`
+- `~/projects/sneat-co/preferans`
 - `~/projects/sneat-co/sneat-go`
 - `~/projects/sneat-co/sneat-bots`
 - `~/projects/bots-go-framework/*`
