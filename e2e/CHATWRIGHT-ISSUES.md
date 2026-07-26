@@ -18,11 +18,12 @@ fixture and this Preferans suite exercises the capability.
 Validation on 2026-07-26:
 
 - runtime-go: `go test -race ./...`, `go vet ./...`, `git diff --check`
-- runtime-ts: `npm test` (192 tests), `npm run typecheck`, `git diff --check`
+- runtime-ts: `npm test` (193 tests), `npm run typecheck`, `git diff --check`
 - runtime-ts inline webhook parity:
   `src/transport/http-transport.test.ts` drives both JSON and form responses
   through `HttpTransport` → `Session` → `TelegramCodec` and asserts the
-  resulting journal entries
+  resulting journal entries; a third case proves an invalid inline method's
+  Telegram-shaped `400` is surfaced as a transport failure
 - focused rich-message regression: Go `TestHandleSendRichMessage_ProjectsBlocksAndCopyText`
   and TypeScript `TelegramCodec.handleCall: native rich messages` both assert
   `Confirmed wallet settlement` from the table caption
