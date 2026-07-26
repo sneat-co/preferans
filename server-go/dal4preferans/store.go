@@ -8,7 +8,7 @@ import (
 
 	"github.com/dal-go/dalgo/dal"
 	"github.com/dal-go/record"
-	"github.com/sneat-games/preferans/server-go/facade4preferans"
+	"github.com/sneat-co/preferans/server-go/facade4preferans"
 )
 
 const extensionID = "preferans"

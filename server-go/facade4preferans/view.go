@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/sneat-games/preferans/server-go/preferans"
+	"github.com/sneat-co/preferans/server-go/preferans"
 )
 
 func viewFor(record GameRecord, viewerUserID string) (View, error) {

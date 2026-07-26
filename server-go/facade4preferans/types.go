@@ -7,7 +7,7 @@ import (
 	"errors"
 	"time"
 
-	"github.com/sneat-games/preferans/server-go/preferans"
+	"github.com/sneat-co/preferans/server-go/preferans"
 )
 
 var (

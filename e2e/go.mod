@@ -1,4 +1,4 @@
-module github.com/sneat-games/preferans/e2e
+module github.com/sneat-co/preferans/e2e
 
 go 1.26.1
 
