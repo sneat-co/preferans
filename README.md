@@ -11,7 +11,8 @@ The initial rules profile is three-player Sochi Preferans:
 - authoritative follow-suit and trump validation
 - pool, mountain and whist scoring with a configurable pool target
 - random robots and Claude Haiku, Sonnet and Opus robots
-- optional stale-safe move timers with random or punitive AWOL play
+- optional stale-safe move timers with random or conservative
+  liability-minimizing AWOL play
 - public per-player stake offers; the minimum is reserved equally when all are ready
 - two-boundary Sneat coin settlement: reserve before play, resolve the capped pot at the end
 - invitations through an injected Sneat invitus port

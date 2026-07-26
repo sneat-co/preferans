@@ -29,8 +29,10 @@ Validation on 2026-07-26:
   `Confirmed wallet settlement` from the table caption
 - Preferans E2E: the real Sneat-Go server first reached a 218-deal final
   settlement, exposing CW-PREF-001's outgoing-type decode bug. On the post-fix
-  rerun, the full Invitus/copy-text/stale-callback journey passed; the robot
-  journey stopped earlier because the host's compressed AWOL task fired after
-  15 seconds while the product scenario budget was 8 seconds. That timing
-  mismatch is outside Chatwright; the exact final-settlement rich edit is
-  covered by both runtime regression suites.
+  rerun, both black-box journeys pass from the final release worktrees:
+  `/games` onboarding, forged-callback recovery, an exact 15-second AWOL move,
+  a full robot game through confirmed wallet settlement, and the
+  Invitus/copy-text/public-minimum-stake flow. The run also exposed a separate
+  Sneat-Go test-host defect: its generic development delayer compressed
+  deadlines while the engine correctly rejected early delivery. Preferans
+  workers now use exact wall-clock scheduling in that host.
