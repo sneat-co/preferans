@@ -37,7 +37,7 @@ func TestPreferansSneatBotJourneys(t *testing.T) {
 		})
 		chat.SendText("/games")
 		menu := chat.ExpectBotMessage().Within(5 * time.Second).IsTextMessage()
-		if !strings.Contains(menu.Snapshot().Text, "🎮 Games") {
+		if !strings.Contains(menu.Snapshot().Text, "🎮 Sneat.Games") {
 			t.Fatalf("/games did not render the games menu: %q", menu.Snapshot().Text)
 		}
 		clickActionContaining(t, menu, "🃏 Preferans")
