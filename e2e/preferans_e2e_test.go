@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -49,23 +48,32 @@ func TestPreferansSneatBotJourneys(t *testing.T) {
 			"Alice | 🪙 50",
 		)
 		assertActionsContain(t, card,
-			"🔗 Invite friend",
-			"🎲 Add Random player",
-			"🤖 Add Haiku AI",
-			"🤖 Add Sonnet AI",
-			"🤖 Add Opus AI",
+			"Your max stake",
+			"Add player",
+			"Score rate",
+			"Move timer",
+			"On timeout",
 		)
 
+		card = clickAndExpectEdit(t, card, "Add player")
+		assertActionsContain(t, card,
+			"Invite friend",
+			"Add Random player",
+			"Add Haiku AI",
+			"Add Sonnet AI",
+			"Add Opus AI",
+			"Back to table",
+		)
 		card = clickAndExpectEdit(t, card, "🎲 Add Random player")
 		card = clickAndExpectEdit(t, card, "🎲 Add Random player")
 		assertContainsAll(t, card.Snapshot().Text,
 			"House-backed",
-			"Robot seats are house-backed and never debit a player wallet.",
+			"Robots are house-backed—they never use player coins.",
 			"🎲 Random",
 		)
 
-		// A forged move must be rejected by the engine and recover by editing
-		// the same persistent card with a useful notice.
+		// A gameplay callback without the card's turn nonce must be rejected
+		// before it reaches the engine and recover by editing the same card.
 		gameID := gameIDFromActions(t, card.Snapshot())
 		chat.SubmitCallback(
 			card.Snapshot().MessageID,
@@ -73,11 +81,15 @@ func TestPreferansSneatBotJourneys(t *testing.T) {
 		)
 		card = card.ExpectEdited().Within(5 * time.Second).IsTextMessage()
 		assertContainsAll(t, card.Snapshot().Text,
-			"That move is not legal now. Your card has been refreshed.",
+			"This game card is out of date. No move was made; the card has been refreshed.",
 		)
 
-		card = clickAndExpectEdit(t, card, "⏱ 15s")
+		card = clickAndExpectEdit(t, card, "Move timer")
+		card = clickAndExpectEdit(t, card, "15s")
+		card = clickAndExpectEdit(t, card, "Back to table")
+		card = clickAndExpectEdit(t, card, "Your max stake")
 		card = clickAndExpectEdit(t, card, "🪙 25")
+		card = clickAndExpectEdit(t, card, "Back to table")
 		card = clickAndExpectEdit(t, card, "✅ Ready")
 
 		// The final explicit Ready both reserves the agreed minimum and starts
@@ -90,7 +102,7 @@ func TestPreferansSneatBotJourneys(t *testing.T) {
 		// legitimate intermediate edits before the human deadline fires.
 		card = expectEditContaining(t, card, 20*time.Second, "⏱ Auto-move:")
 
-		card = playFirstLegalActionsUntilFinished(t, card, 5000)
+		card = playFirstLegalActionsUntilFinished(t, card, 2_000)
 		assertContainsAll(t, card.Snapshot().Text,
 			"Game over",
 			"🪙 Settlement complete",
@@ -106,11 +118,15 @@ func TestPreferansSneatBotJourneys(t *testing.T) {
 		hostChat.SendText("/pref")
 		hostCard := hostChat.ExpectBotMessage().Within(5 * time.Second).IsTextMessage()
 
-		clickActionContaining(t, hostCard, "🔗 Invite friend")
-		inviteMessage := hostChat.ExpectBotMessage().Within(5 * time.Second).IsTextMessage()
-		hostCard = hostCard.ExpectEdited().Within(5 * time.Second).IsTextMessage()
-		payload := inviteStartPayload(t, inviteMessage.Snapshot())
-		assertInviteCopyAction(t, inviteMessage)
+		hostCard = clickAndExpectEdit(t, hostCard, "Add player")
+		hostCard = clickAndExpectEdit(t, hostCard, "Invite friend")
+		hostChat.ExpectNoMessage(250 * time.Millisecond)
+
+		inlineQuery := inlineQueryFromActions(t, hostCard.Snapshot())
+		query := hostChat.SendInlineQuery(inlineQuery).ResultCount(1)
+		inlineAnswer := query.Snapshot()
+		payload := assertPreferansInlineInvitation(t, inlineAnswer)
+		postedInvite := query.Select(0)
 
 		guestChat := world.PrivateChat(cw.User{
 			ID: "bob", FirstName: "Bob", Username: "bob_pref_e2e",
@@ -120,15 +136,24 @@ func TestPreferansSneatBotJourneys(t *testing.T) {
 		hostCard = hostCard.ExpectEdited().Within(5 * time.Second).IsTextMessage()
 		assertContainsAll(t, hostCard.Snapshot().Text, "Charlie | 🪙 50", "Bob | 🪙 50")
 
+		hostCard = clickAndExpectEdit(t, hostCard, "Add player")
 		hostCard = clickAndExpectEdit(t, hostCard, "🎲 Add Random player")
 		guestCard = guestCard.ExpectEdited().Within(5 * time.Second).IsTextMessage()
+		closedInvite := postedInvite.WaitForEdit()
+		if !strings.Contains(closedInvite.Caption, "Table full") ||
+			!strings.Contains(closedInvite.Caption, "joining is closed") ||
+			len(closedInvite.Actions) != 0 {
+			t.Fatalf("closed posted invitation = %#v", closedInvite)
+		}
 
+		guestCard = clickAndExpectEdit(t, guestCard, "Your max stake")
 		clickActionContaining(t, guestCard, "🪙 25")
 		hostCard = hostCard.ExpectEdited().Within(5 * time.Second).IsTextMessage()
 		guestCard = guestCard.ExpectEdited().Within(5 * time.Second).IsTextMessage()
 		assertContainsAll(t, hostCard.Snapshot().Text, "Bob | 🪙 25")
 		assertContainsAll(t, guestCard.Snapshot().Text, "Charlie | 🪙 50")
 
+		guestCard = clickAndExpectEdit(t, guestCard, "Back to table")
 		clickActionContaining(t, guestCard, "✅ Ready")
 		hostCard = hostCard.ExpectEdited().Within(5 * time.Second).IsTextMessage()
 		guestCard = guestCard.ExpectEdited().Within(5 * time.Second).IsTextMessage()
@@ -138,6 +163,68 @@ func TestPreferansSneatBotJourneys(t *testing.T) {
 		guestCard = guestCard.ExpectEdited().Within(5 * time.Second).IsTextMessage()
 		assertContainsAll(t, hostCard.Snapshot().Text, "🃏 Preferans · Deal")
 		assertContainsAll(t, guestCard.Snapshot().Text, "🃏 Preferans · Deal")
+	})
+
+	t.Run("Russian lobby and setup stay localized", func(t *testing.T) {
+		chat := world.PrivateChat(cw.User{
+			ID:           "ivan",
+			FirstName:    "Иван",
+			Username:     "ivan_pref_e2e",
+			LanguageCode: "ru",
+		})
+		chat.SendText("/pref")
+		card := chat.ExpectBotMessage().Within(5 * time.Second).IsTextMessage()
+		assertContainsAll(t, card.Snapshot().Text,
+			"🃏 Преферанс · Стол",
+			"Приватный стол на троих",
+			"Сочинская система",
+			"Место | Игрок | Ставка | Статус",
+		)
+		assertActionsContain(t, card,
+			"Ваша макс. ставка",
+			"Добавить игрока",
+			"Курс очков",
+			"Таймер хода",
+			"При пропуске",
+		)
+		assertRussianPreferansCardHasNoCoreEnglish(t, card.Snapshot())
+
+		card = clickAndExpectEdit(t, card, "Добавить игрока")
+		assertActionsContain(t, card,
+			"Пригласить друга",
+			"Добавить случайного игрока",
+			"Добавить ИИ Haiku",
+			"Добавить ИИ Sonnet",
+			"Добавить ИИ Opus",
+			"Назад к столу",
+		)
+		assertRussianPreferansCardHasNoCoreEnglish(t, card.Snapshot())
+
+		card = clickAndExpectEdit(t, card, "Назад к столу")
+		card = clickAndExpectEdit(t, card, "Таймер хода")
+		assertActionsContain(t, card, "Выкл.", "15 сек.", "60 сек.", "Назад к столу")
+		assertRussianPreferansCardHasNoCoreEnglish(t, card.Snapshot())
+
+		card = clickAndExpectEdit(t, card, "Назад к столу")
+		card = clickAndExpectEdit(t, card, "При пропуске")
+		assertActionsContain(t, card,
+			"Случайный допустимый ход",
+			"Самый безопасный ход",
+			"Назад к столу",
+		)
+		assertRussianPreferansCardHasNoCoreEnglish(t, card.Snapshot())
+
+		card = clickAndExpectEdit(t, card, "Назад к столу")
+		card = clickAndExpectEdit(t, card, "Добавить игрока")
+		card = clickAndExpectEdit(t, card, "Добавить случайного игрока")
+		card = clickAndExpectEdit(t, card, "Добавить случайного игрока")
+		card = clickAndExpectEdit(t, card, "Готов")
+		assertContainsAll(t, card.Snapshot().Text,
+			"🃏 Преферанс · Сдача",
+			"Ваши карты",
+		)
+		assertActionsContain(t, card, "Пас")
+		assertRussianPreferansCardHasNoCoreEnglish(t, card.Snapshot())
 	})
 }
 
@@ -197,6 +284,7 @@ func startSneatChatwrightServer(
 		"TELEGRAM_BOT_TOKEN_PREFERANS_E2E="+sneatBotToken,
 		"TELEGRAM_WEBHOOK_SECRET=",
 		"SNEAT_TELEGRAM_BOT_API_BASE_URL="+telegramBotAPIURL,
+		"SNEAT_CHATWRIGHT_PREFERANS_POOL_TARGET=1",
 		"ANTHROPIC_API_KEY=",
 	)
 	if err = command.Start(); err != nil {
@@ -254,17 +342,72 @@ func playFirstLegalActionsUntilFinished(
 		if strings.Contains(snapshot.Text, "Game over") {
 			return card
 		}
-		row, column, found := findAction(snapshot, func(action platform.Action) bool {
-			return strings.Contains(action.ID, "a=x")
-		})
+		var row, column int
+		var found bool
+		if hasLegalActionWithPrefix(snapshot, "discard:") {
+			row, column, found = findLastAction(snapshot, func(action platform.Action) bool {
+				return strings.HasPrefix(legalActionValue(action), "discard:")
+			})
+		} else if strings.Contains(snapshot.Text, "Auction") {
+			row, column, found = findAction(snapshot, func(action platform.Action) bool {
+				return strings.HasPrefix(legalActionValue(action), "bid:")
+			})
+		} else if hasLegalActionValue(snapshot, "whist") {
+			row, column, found = findAction(snapshot, func(action platform.Action) bool {
+				return legalActionValue(action) == "pass"
+			})
+		}
 		if !found {
-			t.Fatalf("active game has no legal action after %d moves: %q", i, snapshot.Text)
+			row, column, found = findAction(snapshot, func(action platform.Action) bool {
+				return strings.Contains(action.ID, "a=x")
+			})
+		}
+		if !found {
+			card = card.ExpectEdited().Within(5 * time.Second).IsTextMessage()
+			continue
 		}
 		card.ExpectAction(row, column).Click()
 		card = card.ExpectEdited().Within(5 * time.Second).IsTextMessage()
 	}
-	t.Fatalf("game did not finish within %d human actions", maxActions)
+	t.Fatalf("game did not finish within %d card updates:\n%s", maxActions, card.Snapshot().Text)
 	return card
+}
+
+func legalActionValue(action platform.Action) string {
+	values, err := url.ParseQuery(strings.TrimPrefix(action.ID, "pref?"))
+	if err != nil {
+		return ""
+	}
+	return values.Get("x")
+}
+
+func hasLegalActionValue(message platform.Message, value string) bool {
+	_, _, found := findAction(message, func(action platform.Action) bool {
+		return legalActionValue(action) == value
+	})
+	return found
+}
+
+func hasLegalActionWithPrefix(message platform.Message, prefix string) bool {
+	_, _, found := findAction(message, func(action platform.Action) bool {
+		return strings.HasPrefix(legalActionValue(action), prefix)
+	})
+	return found
+}
+
+func findLastAction(
+	message platform.Message,
+	match func(platform.Action) bool,
+) (row, column int, found bool) {
+	for rowIndex := len(message.Actions) - 1; rowIndex >= 0; rowIndex-- {
+		actions := message.Actions[rowIndex]
+		for columnIndex := len(actions) - 1; columnIndex >= 0; columnIndex-- {
+			if match(actions[columnIndex]) {
+				return rowIndex, columnIndex, true
+			}
+		}
+	}
+	return 0, 0, false
 }
 
 func clickAndExpectEdit(
@@ -342,47 +485,126 @@ func assertContainsAll(t *testing.T, text string, values ...string) {
 	}
 }
 
-var inviteLinkPattern = regexp.MustCompile(`https://t\.me/SneatBot\?start=([A-Za-z0-9_-]+)`)
-
-func inviteStartPayload(t *testing.T, message platform.Message) string {
+func assertRussianPreferansCardHasNoCoreEnglish(t *testing.T, message platform.Message) {
 	t.Helper()
-	if match := inviteLinkPattern.FindStringSubmatch(message.Text); len(match) == 2 {
-		return match[1]
-	}
+	var content strings.Builder
+	content.WriteString(message.Text)
 	for _, row := range message.Actions {
 		for _, action := range row {
-			if action.URL == "" {
-				continue
-			}
-			shareURL, err := url.Parse(action.URL)
-			if err != nil {
-				continue
-			}
-			link := shareURL.Query().Get("url")
-			if match := inviteLinkPattern.FindStringSubmatch(link); len(match) == 2 {
-				return match[1]
+			content.WriteByte('\n')
+			content.WriteString(action.Label)
+		}
+	}
+	lower := strings.ToLower(content.String())
+	for _, phrase := range []string{
+		"preferans · lobby",
+		"private three-player table",
+		"player reserve",
+		"table settings",
+		"open seat",
+		"waiting",
+		"your max stake",
+		"add player",
+		"score rate",
+		"move timer",
+		"on timeout",
+		"cancel table",
+		"invite friend",
+		"add random player",
+		"back to table",
+		"random legal move",
+		"safest legal move",
+	} {
+		if strings.Contains(lower, phrase) {
+			t.Errorf("Russian Preferans card leaked English UI phrase %q:\n%s", phrase, content.String())
+		}
+	}
+}
+
+func inlineQueryFromActions(t *testing.T, message platform.Message) string {
+	t.Helper()
+	for _, row := range message.Actions {
+		for _, action := range row {
+			if action.OpensInlineQuery {
+				if action.InlineQuery == "" {
+					t.Fatal("Preferans chosen-chat action has no inline query")
+				}
+				query, err := url.Parse(action.InlineQuery)
+				if err != nil {
+					t.Fatalf("parse Preferans chosen-chat query: %v", err)
+				}
+				if query.Path != "pref" || query.Query().Get("i") == "" ||
+					len(query.Query()) != 1 || query.Query().Get("t") != "" {
+					t.Fatalf("Preferans inline query must contain only opaque invite ID: %q", action.InlineQuery)
+				}
+				return action.InlineQuery
 			}
 		}
 	}
-	t.Fatalf("Preferans invite start payload is missing: text=%q actions=%#v",
+	t.Fatalf("Preferans chosen-chat inline action is missing: text=%q actions=%#v",
 		message.Text, message.Actions)
 	return ""
 }
 
-func assertInviteCopyAction(t *testing.T, message *cw.BotMessage) {
+func assertPreferansInlineInvitation(
+	t *testing.T,
+	answer platform.InlineQueryAnswer,
+) string {
 	t.Helper()
-	snapshot := message.Snapshot()
-	link := inviteLinkPattern.FindString(snapshot.Text)
-	if link == "" {
-		t.Fatalf("Preferans invite deep link is missing from %q", snapshot.Text)
+	if !answer.IsPersonal {
+		t.Fatal("Preferans invitation inline answer must be personal")
 	}
-	row, column, found := findAction(snapshot, func(action platform.Action) bool {
-		return strings.Contains(action.Label, "Copy invite link")
-	})
-	if !found {
-		t.Fatalf("Preferans copy action is missing from %#v", snapshot.Actions)
+	if len(answer.Results) != 1 {
+		t.Fatalf("Preferans inline answer results = %d, want 1", len(answer.Results))
 	}
-	message.ExpectAction(row, column).CopyText(link)
+	result := answer.Results[0]
+	if result.Type != "photo" {
+		t.Fatalf("Preferans invitation result type = %q, want photo", result.Type)
+	}
+	const imageURL = "https://sneat.app/static/img/preferans/invite-card.jpg"
+	if result.PhotoURL != imageURL || result.ThumbnailURL != imageURL {
+		t.Fatalf("Preferans invitation image = %q / %q, want %q",
+			result.PhotoURL, result.ThumbnailURL, imageURL)
+	}
+	assertContainsAll(t, result.Caption,
+		"Charlie invited you to play Preferans",
+		"Private 3-player table · Sochi scoring",
+		"At the table: Charlie (host)",
+		"2 seats are open",
+		"Offers: Charlie 🪙 50",
+		"Reserve: lowest player offer when everyone is ready",
+		"10 game points = 🪙 1",
+		"Timer off",
+	)
+	if strings.Contains(result.Caption, "https://") ||
+		strings.Contains(result.Caption, "t.me/") ||
+		strings.Contains(result.Caption, "?start=") {
+		t.Fatalf("Preferans invitation caption exposes a raw link:\n%s", result.Caption)
+	}
+	if len(result.Actions) != 1 || len(result.Actions[0]) != 1 {
+		t.Fatalf("Preferans invitation must expose only one Join button: %#v", result.Actions)
+	}
+	join := result.Actions[0][0]
+	if join.Label != "🃏 Join table" || join.URL == "" || join.ID != "" {
+		t.Fatalf("Preferans invitation Join action = %#v", join)
+	}
+	deepLink, err := url.Parse(join.URL)
+	if err != nil {
+		t.Fatalf("parse Preferans Join deep link: %v", err)
+	}
+	if !strings.EqualFold(deepLink.Host, "t.me") ||
+		strings.Trim(deepLink.Path, "/") != "SneatBot" {
+		t.Fatalf("Preferans Join deep link targets %q, want t.me/SneatBot", join.URL)
+	}
+	payload := deepLink.Query().Get("start")
+	if payload == "" {
+		t.Fatalf("Preferans Join deep link has no start payload: %q", join.URL)
+	}
+	inviteID, token, ok := strings.Cut(strings.TrimPrefix(payload, "pref_"), "_")
+	if !ok || inviteID == "" || token == "" {
+		t.Fatalf("Preferans Join deep link lacks invite credentials: %q", payload)
+	}
+	return payload
 }
 
 func gameIDFromActions(t *testing.T, message platform.Message) string {

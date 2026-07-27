@@ -3,6 +3,7 @@
 package facade4preferans
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -90,6 +91,78 @@ func TestOpenWhistAIPromptContainsOnlyLegallyVisibleHands(t *testing.T) {
 	}
 }
 
+func TestAIPromptIncludesPublicDecisionHistoryWithoutHiddenCards(t *testing.T) {
+	record := openDefenseRecord()
+	record.Players[1].Kind = PlayerAI
+	record.Engine.Auction.History = []preferans.AuctionCall{
+		{
+			Seat: 0,
+			Action: preferans.Action{
+				Type:     preferans.ActionBid,
+				Contract: preferans.GameContract(6, preferans.Spades),
+			},
+		},
+		{Seat: 1, Action: preferans.Action{Type: preferans.ActionPass}},
+	}
+	record.Engine.LastTrick = []preferans.PlayedCard{
+		{Seat: 0, Card: preferans.Card{Suit: preferans.Spades, Rank: preferans.Seven}},
+		{Seat: 1, Card: preferans.Card{Suit: preferans.Spades, Rank: preferans.Eight}},
+		{Seat: 2, Card: preferans.Card{Suit: preferans.Spades, Rank: preferans.Nine}},
+	}
+	record.Engine.CurrentTrick = []preferans.PlayedCard{
+		{Seat: 2, Card: preferans.Card{Suit: preferans.Hearts, Rank: preferans.Ten}},
+	}
+	for deal := 1; deal <= maxAIPromptDealHistory+2; deal++ {
+		record.Engine.DealHistory = append(record.Engine.DealHistory, preferans.DealSummary{
+			Deal:     deal,
+			Contract: preferans.GameContract(6, preferans.Spades),
+			Declarer: 0,
+			Tricks:   [3]int{6, 2, 2},
+			Reason:   preferans.DealEndAllTricksPlayed,
+		})
+	}
+	hiddenDiscard := preferans.Card{Suit: preferans.Spades, Rank: preferans.Queen}
+	record.Engine.Discard = []preferans.Card{hiddenDiscard}
+	record.Engine.Scores[0].Whists[1] = 12
+	record.Engine.Scores[0].Whists[2] = 34
+
+	prompt := aiPrompt(record, 1, nil)
+	contract := preferans.GameContract(6, preferans.Spades).Label()
+	for _, want := range []string{
+		fmt.Sprintf("Auction history (oldest to newest): Declarer=%s; Whister=Pass;", contract),
+		fmt.Sprintf(
+			"Last completed trick: Declarer=%s Whister=%s Passer=%s.",
+			record.Engine.LastTrick[0].Card.Emoji(),
+			record.Engine.LastTrick[1].Card.Emoji(),
+			record.Engine.LastTrick[2].Card.Emoji(),
+		),
+		fmt.Sprintf("Current trick: Passer=%s.", record.Engine.CurrentTrick[0].Card.Emoji()),
+		fmt.Sprintf(
+			"Deal 3: contract=%s; declarer=Declarer; tricks=Declarer:6,Whister:2,Passer:2; reason=all_tricks_played",
+			contract,
+		),
+		fmt.Sprintf(
+			"Deal 7: contract=%s; declarer=Declarer; tricks=Declarer:6,Whister:2,Passer:2; reason=all_tricks_played",
+			contract,
+		),
+		"Declarer(pool=0,mountain=0,tricks=0,whists_vs=Whister:12|Passer:34);",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("prompt does not contain %q:\n%s", want, prompt)
+		}
+	}
+	for _, absent := range []string{
+		"Deal 1: contract=",
+		"Deal 2: contract=",
+		record.Engine.Hands[0][0].Emoji(),
+		hiddenDiscard.Emoji(),
+	} {
+		if strings.Contains(prompt, absent) {
+			t.Fatalf("prompt leaked or exceeded its history bound with %q:\n%s", absent, prompt)
+		}
+	}
+}
+
 func TestMisereViewOpensBothDefenderHandsOnly(t *testing.T) {
 	record := openDefenseRecord()
 	record.Engine.Contract = preferans.Misere
@@ -103,6 +176,42 @@ func TestMisereViewOpensBothDefenderHandsOnly(t *testing.T) {
 	}
 	assertVisibleSeats(t, declarerView, 0, 1, 2)
 
+	defenderView, err := viewFor(record, "whister")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertVisibleSeats(t, defenderView, 1, 2)
+}
+
+func TestForehandMisereViewKeepsDefenseClosedUntilLead(t *testing.T) {
+	record := openDefenseRecord()
+	record.Engine.Contract = preferans.Misere
+	record.Engine.Forehand = 0
+	record.Engine.Declarer = 0
+	record.Engine.Current = 0
+	record.Engine.CurrentHand = 0
+	record.Engine.DefenseController = -1
+	record.Engine.OpenHands = [3]bool{}
+	record.Engine.MisereDefensePending = true
+
+	for seat, player := range record.Players {
+		view, err := viewFor(record, player.UserID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertVisibleSeats(t, view, seat)
+	}
+	if err := record.Engine.Apply(0, preferans.Action{
+		Type: preferans.ActionPlay,
+		Card: record.Engine.Hands[0][0],
+	}); err != nil {
+		t.Fatal(err)
+	}
+	declarerView, err := viewFor(record, "declarer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertVisibleSeats(t, declarerView, 0, 1, 2)
 	defenderView, err := viewFor(record, "whister")
 	if err != nil {
 		t.Fatal(err)

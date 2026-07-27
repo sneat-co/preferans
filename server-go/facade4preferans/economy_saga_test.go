@@ -879,8 +879,14 @@ func TestAITransportFailuresFallBackToLegalMove(t *testing.T) {
 	if err = engine.ValidateAction(engine.Current, action); err != nil {
 		t.Fatalf("fallback action is illegal: %v", err)
 	}
-	if ai.calls != maxAIValidationAttempts || warning == "" {
-		t.Fatalf("AI calls=%d warning=%q", ai.calls, warning)
+	if ai.calls != maxAIValidationAttempts || warning.Empty() {
+		t.Fatalf("AI calls=%d warning=%+v", ai.calls, warning)
+	}
+	if warning.Code != AIWarningTransportFailures ||
+		warning.Model != ModelHaiku ||
+		warning.Attempts != maxAIValidationAttempts ||
+		warning.TransportFailures != maxAIValidationAttempts {
+		t.Fatalf("structured transport warning = %+v", warning)
 	}
 }
 
@@ -908,8 +914,14 @@ func TestAIHungRequestsAreBoundedAndFallBackToLegalMove(t *testing.T) {
 	if err = engine.ValidateAction(engine.Current, action); err != nil {
 		t.Fatalf("fallback action is illegal: %v", err)
 	}
-	if ai.calls != maxAIValidationAttempts || warning == "" {
-		t.Fatalf("AI calls=%d warning=%q", ai.calls, warning)
+	if ai.calls != maxAIValidationAttempts || warning.Empty() {
+		t.Fatalf("AI calls=%d warning=%+v", ai.calls, warning)
+	}
+	if warning.Code != AIWarningTransportFailures ||
+		warning.Model != ModelHaiku ||
+		warning.Attempts != maxAIValidationAttempts ||
+		warning.TransportFailures != maxAIValidationAttempts {
+		t.Fatalf("structured timeout warning = %+v", warning)
 	}
 }
 
@@ -917,6 +929,7 @@ type recordingLobbyScheduler struct {
 	gameID    string
 	expiresAt time.Time
 	err       error
+	calls     int
 }
 
 func (s *recordingLobbyScheduler) ScheduleLobbyExpiry(
@@ -924,9 +937,117 @@ func (s *recordingLobbyScheduler) ScheduleLobbyExpiry(
 	gameID string,
 	expiresAt time.Time,
 ) error {
+	s.calls++
 	s.gameID = gameID
 	s.expiresAt = expiresAt
 	return s.err
+}
+
+func TestReservationRequiresAndRetriesShortenedLobbyExpiryBeforeDebit(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore()
+	wallet := newIdempotentFaultWallet()
+	service := sagaService(store, wallet)
+	game := readyOneHumanLobby(service.Now())
+	wallet.balances["human"] = 500
+	if err := store.Create(ctx, game); err != nil {
+		t.Fatal(err)
+	}
+	scheduler := &recordingLobbyScheduler{err: errInjected}
+	service.LobbyScheduler = scheduler
+
+	if err := service.RetryReservation(ctx, game.ID); !errors.Is(err, errInjected) {
+		t.Fatalf("reservation scheduling error = %v, want injected failure", err)
+	}
+	pending, err := store.Get(ctx, game.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pending.ReservationStatus != ReservationReserving ||
+		pending.LobbyExpiresAt.IsZero() ||
+		pending.LobbyExpiresAt.Sub(service.Now()) != ReservedLobbyLifetime {
+		t.Fatalf("shortened reservation lease = %+v", pending)
+	}
+	if wallet.stakeCalls != 0 || anyStakeAttempted(pending.StakeAttempted) {
+		t.Fatalf("wallet touched before durable shortened expiry: calls=%d attempted=%v",
+			wallet.stakeCalls, pending.StakeAttempted)
+	}
+
+	scheduler.err = nil
+	if err = service.RetryReservation(ctx, game.ID); err != nil {
+		t.Fatal(err)
+	}
+	started, err := store.Get(ctx, game.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if scheduler.calls != 2 || wallet.stakeApplications != 1 ||
+		!started.Started || started.ReservationStatus != ReservationReserved {
+		t.Fatalf("resumed reservation game=%+v scheduler=%+v wallet=%+v",
+			started, scheduler, wallet)
+	}
+}
+
+func TestStaleLobbyExpiryRepairsCurrentLeaseOrExecutesItWhenDue(t *testing.T) {
+	t.Run("repairs current future lease", func(t *testing.T) {
+		ctx := context.Background()
+		store := NewMemoryStore()
+		service := sagaService(store, newIdempotentFaultWallet())
+		game := readyOneHumanLobby(service.Now())
+		game.ID = "stale-future"
+		game.ReservationStatus = ReservationReserving
+		game.IntendedStakeCoins = 50
+		game.LobbyExpiresAt = service.Now().Add(ReservedLobbyLifetime)
+		if err := store.Create(ctx, game); err != nil {
+			t.Fatal(err)
+		}
+		scheduler := new(recordingLobbyScheduler)
+		service.LobbyScheduler = scheduler
+
+		if err := service.RunLobbyExpiry(
+			ctx,
+			game.ID,
+			service.Now().Add(DefaultLobbyLifetime),
+		); err != nil {
+			t.Fatal(err)
+		}
+		if scheduler.calls != 1 ||
+			scheduler.gameID != game.ID ||
+			!scheduler.expiresAt.Equal(game.LobbyExpiresAt) {
+			t.Fatalf("stale worker did not repair current lease: %+v", scheduler)
+		}
+	})
+
+	t.Run("executes current due lease", func(t *testing.T) {
+		ctx := context.Background()
+		store := NewMemoryStore()
+		service := sagaService(store, newIdempotentFaultWallet())
+		game := readyOneHumanLobby(service.Now())
+		game.ID = "stale-due"
+		game.ReservationStatus = ReservationReserving
+		game.IntendedStakeCoins = 50
+		game.LobbyExpiresAt = service.Now()
+		if err := store.Create(ctx, game); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := service.RunLobbyExpiry(
+			ctx,
+			game.ID,
+			service.Now().Add(DefaultLobbyLifetime),
+		); err != nil {
+			t.Fatal(err)
+		}
+		expired, err := store.Get(ctx, game.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if expired.Lifecycle != LifecycleExpired ||
+			expired.CloseReason != CloseReasonLobbyExpired ||
+			expired.ReservationStatus != ReservationRefunded {
+			t.Fatalf("stale worker did not execute due current lease: %+v", expired)
+		}
+	})
 }
 
 func TestCreateGameSchedulesDurableLobbyExpiry(t *testing.T) {

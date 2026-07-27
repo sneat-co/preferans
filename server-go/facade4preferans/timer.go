@@ -18,7 +18,9 @@ func (s *Service) armTurnTimer(ctx context.Context, gameID string) error {
 	if err != nil {
 		return err
 	}
+	turn := timerTurnIdentityFor(record)
 	shouldArm := record.Started &&
+		effectiveLifecycle(record) == LifecycleActive &&
 		record.MoveTimeout > 0 &&
 		!record.Engine.IsFinished() &&
 		record.Engine.Current >= 0 &&
@@ -28,31 +30,78 @@ func (s *Service) armTurnTimer(ctx context.Context, gameID string) error {
 		if record.TurnDeadline.IsZero() {
 			return nil
 		}
-		_, err = s.Store.Update(ctx, gameID, func(current *GameRecord) error {
-			current.TurnNonce++
-			current.TurnDeadline = time.Time{}
-			current.UpdatedAt = s.Now().UTC()
-			return nil
-		})
-		return err
+		for {
+			expectedRevision := record.Revision
+			_, err = s.Store.Update(ctx, gameID, func(current *GameRecord) error {
+				if !turn.matches(*current) {
+					return errStaleTurnTimeout
+				}
+				if current.Revision != expectedRevision {
+					return ErrConcurrentUpdate
+				}
+				current.TurnNonce++
+				current.TurnDeadline = time.Time{}
+				current.UpdatedAt = s.Now().UTC()
+				return nil
+			})
+			switch {
+			case err == nil, errors.Is(err, errStaleTurnTimeout):
+				return nil
+			case !errors.Is(err, ErrConcurrentUpdate):
+				return err
+			}
+			record, err = s.reloadSameTimerTurn(ctx, gameID, turn)
+			if errors.Is(err, errStaleTurnTimeout) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+		}
 	}
 	if s.Scheduler == nil {
 		return ErrTimerUnavailable
 	}
-
-	expectedRevision := record.Revision
-	dueAt := s.Now().UTC().Add(time.Duration(record.MoveTimeout) * time.Second)
-	armed, err := s.Store.Update(ctx, gameID, func(current *GameRecord) error {
-		if current.Revision != expectedRevision || current.Engine.Current != record.Engine.Current {
-			return ErrConcurrentUpdate
-		}
-		current.TurnNonce++
-		current.TurnDeadline = dueAt
-		current.UpdatedAt = s.Now().UTC()
+	// Another arming call already owns this exact turn. Do not extend its
+	// deadline or create a second scheduled delivery.
+	if !record.TurnDeadline.IsZero() {
 		return nil
-	})
-	if err != nil {
-		return err
+	}
+
+	dueAt := s.Now().UTC().Add(time.Duration(record.MoveTimeout) * time.Second)
+	var armed GameRecord
+	for {
+		expectedRevision := record.Revision
+		armed, err = s.Store.Update(ctx, gameID, func(current *GameRecord) error {
+			if !turn.matches(*current) {
+				return errStaleTurnTimeout
+			}
+			if current.Revision != expectedRevision {
+				return ErrConcurrentUpdate
+			}
+			current.TurnNonce++
+			current.TurnDeadline = dueAt
+			current.UpdatedAt = s.Now().UTC()
+			return nil
+		})
+		switch {
+		case err == nil:
+			// Continue below and schedule the successfully persisted deadline.
+		case errors.Is(err, errStaleTurnTimeout):
+			return nil
+		case errors.Is(err, ErrConcurrentUpdate):
+			record, err = s.reloadSameTimerTurn(ctx, gameID, turn)
+			if errors.Is(err, errStaleTurnTimeout) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			continue
+		default:
+			return err
+		}
+		break
 	}
 	if err = s.Scheduler.ScheduleTurnTimeout(ctx, gameID, armed.TurnNonce, dueAt); err != nil {
 		_, _ = s.Store.Update(ctx, gameID, func(current *GameRecord) error {
@@ -70,57 +119,171 @@ func (s *Service) armTurnTimer(ctx context.Context, gameID string) error {
 // RunTurnTimeout applies the configured legal fallback for the still-current
 // human turn. A stale or early delivery is an idempotent no-op.
 func (s *Service) RunTurnTimeout(ctx context.Context, gameID string, turnNonce int64) error {
-	record, err := s.Store.Get(ctx, gameID)
-	if err != nil {
+	if err := s.expireActiveGameIfDue(ctx, gameID); err != nil {
 		return err
 	}
-	if record.TurnNonce != turnNonce ||
-		record.TurnDeadline.IsZero() ||
-		s.Now().UTC().Before(record.TurnDeadline) ||
-		record.Engine.IsFinished() {
-		return nil
-	}
-	seat := record.Engine.Current
-	if seat < 0 || seat >= len(record.Players) || !record.Players[seat].IsHuman() {
-		return nil
-	}
-
-	action, err := s.awolAction(record, seat)
-	if err != nil {
-		return err
-	}
-	expectedRevision := record.Revision
-	_, err = s.Store.Update(ctx, gameID, func(current *GameRecord) error {
-		if current.Revision != expectedRevision ||
-			current.TurnNonce != turnNonce ||
-			current.Engine.Current != seat ||
-			current.TurnDeadline.IsZero() ||
-			s.Now().UTC().Before(current.TurnDeadline) {
-			return errStaleTurnTimeout
-		}
-		if err := current.Engine.Apply(seat, action); err != nil {
+	var deliveredTurn timerTurnIdentity
+	haveDeliveredTurn := false
+	for {
+		record, err := s.Store.Get(ctx, gameID)
+		if err != nil {
 			return err
 		}
-		current.TurnNonce++
-		current.TurnDeadline = time.Time{}
-		current.LastAutoMove = fmt.Sprintf(
-			"⏱ %s timed out — %s was played automatically.",
-			current.Players[seat].Name,
-			action.Label(),
-		)
-		current.UpdatedAt = s.Now().UTC()
-		return nil
-	})
-	if errors.Is(err, errStaleTurnTimeout) {
-		return nil
+		if effectiveLifecycle(record) != LifecycleActive ||
+			record.Engine.IsFinished() {
+			return nil
+		}
+		if record.TurnNonce != turnNonce {
+			// A retry of a delivery that already committed its action must
+			// never replay it. If its post-commit continuation was interrupted,
+			// the cleared deadline or robot turn identifies safe resume work.
+			seat := record.Engine.Current
+			if record.TurnDeadline.IsZero() ||
+				(seat >= 0 && seat < len(record.Players) &&
+					!record.Players[seat].IsHuman()) {
+				return s.ResumeGame(ctx, gameID)
+			}
+			return nil
+		}
+		if record.TurnDeadline.IsZero() {
+			return s.ResumeGame(ctx, gameID)
+		}
+		if s.Now().UTC().Before(record.TurnDeadline) {
+			if s.Scheduler == nil {
+				return ErrTimerUnavailable
+			}
+			if err = s.Scheduler.ScheduleTurnTimeout(
+				ctx,
+				gameID,
+				record.TurnNonce,
+				record.TurnDeadline,
+			); err != nil {
+				return fmt.Errorf("reschedule early preferans turn timeout: %w", err)
+			}
+			return nil
+		}
+		seat := record.Engine.Current
+		if seat < 0 || seat >= len(record.Players) || !record.Players[seat].IsHuman() {
+			return nil
+		}
+
+		turn := timerTurnIdentityFor(record)
+		if !haveDeliveredTurn {
+			deliveredTurn = turn
+			haveDeliveredTurn = true
+		} else if !deliveredTurn.matches(record) {
+			// A retry may cross a genuine turn transition whose revision also
+			// changed. The old delivery must never act on that new turn.
+			return nil
+		}
+		action, err := s.awolAction(record, seat)
+		if err != nil {
+			return err
+		}
+		expectedRevision := record.Revision
+		_, err = s.Store.Update(ctx, gameID, func(current *GameRecord) error {
+			if !deliveredTurn.matches(*current) {
+				return errStaleTurnTimeout
+			}
+			if current.Revision != expectedRevision {
+				return ErrConcurrentUpdate
+			}
+			if current.TurnDeadline.IsZero() ||
+				s.Now().UTC().Before(current.TurnDeadline) {
+				return errStaleTurnTimeout
+			}
+			if err := current.Engine.Apply(seat, action); err != nil {
+				return err
+			}
+			current.TurnNonce++
+			current.TurnDeadline = time.Time{}
+			current.LastAutoMoveData = &AutoMoveNotice{
+				PlayerName: current.Players[seat].Name,
+				Action:     action,
+			}
+			current.LastAutoMove = fmt.Sprintf(
+				"⏱ %s timed out — %s was played automatically.",
+				current.Players[seat].Name,
+				action.Label(),
+			)
+			current.LastAIWarning = ""
+			current.LastAIWarningData = nil
+			now := s.Now().UTC()
+			refreshActiveGameExpiry(current, now)
+			current.UpdatedAt = now
+			return nil
+		})
+		switch {
+		case err == nil:
+			if err = s.ResumeGame(ctx, gameID); err != nil {
+				return fmt.Errorf(
+					"%w: resume committed timeout action: %w",
+					ErrProgressPending,
+					err,
+				)
+			}
+			return nil
+		case errors.Is(err, errStaleTurnTimeout):
+			return nil
+		case errors.Is(err, ErrConcurrentUpdate):
+			if err = ctx.Err(); err != nil {
+				return err
+			}
+			// Re-read and recompute the legal fallback. Presentation-only
+			// writes preserve the identity; real play changes it and exits as
+			// an idempotent stale delivery on the next iteration.
+			continue
+		default:
+			return err
+		}
 	}
+}
+
+type timerTurnIdentity struct {
+	nonce       int64
+	deadline    time.Time
+	deal        int
+	phase       preferans.Phase
+	current     int
+	currentHand int
+}
+
+func timerTurnIdentityFor(record GameRecord) timerTurnIdentity {
+	return timerTurnIdentity{
+		nonce:       record.TurnNonce,
+		deadline:    record.TurnDeadline,
+		deal:        record.Engine.Deal,
+		phase:       record.Engine.Phase,
+		current:     record.Engine.Current,
+		currentHand: record.Engine.CurrentHand,
+	}
+}
+
+func (turn timerTurnIdentity) matches(record GameRecord) bool {
+	return record.TurnNonce == turn.nonce &&
+		record.TurnDeadline.Equal(turn.deadline) &&
+		record.Engine.Deal == turn.deal &&
+		record.Engine.Phase == turn.phase &&
+		record.Engine.Current == turn.current &&
+		record.Engine.CurrentHand == turn.currentHand
+}
+
+func (s *Service) reloadSameTimerTurn(
+	ctx context.Context,
+	gameID string,
+	turn timerTurnIdentity,
+) (GameRecord, error) {
+	if err := ctx.Err(); err != nil {
+		return GameRecord{}, err
+	}
+	record, err := s.Store.Get(ctx, gameID)
 	if err != nil {
-		return err
+		return GameRecord{}, err
 	}
-	if err = s.advanceRobots(ctx, gameID); err != nil {
-		return err
+	if !turn.matches(record) {
+		return GameRecord{}, errStaleTurnTimeout
 	}
-	return s.armTurnTimer(ctx, gameID)
+	return record, nil
 }
 
 func (s *Service) awolAction(record GameRecord, seat int) (preferans.Action, error) {

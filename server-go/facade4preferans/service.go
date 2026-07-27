@@ -23,12 +23,17 @@ type Service struct {
 	AIAttemptTimeout time.Duration
 	Scheduler        TimeoutScheduler
 	LobbyScheduler   LobbyExpiryScheduler
+	ActiveScheduler  ActiveGameExpiryScheduler
 	Random           IntnSource
 	Now              func() time.Time
+	PoolTarget       int
+	MaxDeals         int
 }
 
 const DefaultMaxStakeCoins = 50
 const RobotMaxStakeCoins = 100
+const DefaultPoolTarget = 10
+const DefaultMaxDeals = 100
 
 func New(store Store, wallet CoinWallet, invites InvitePort, ai AIClient) *Service {
 	return &Service{
@@ -36,6 +41,8 @@ func New(store Store, wallet CoinWallet, invites InvitePort, ai AIClient) *Servi
 		AIAttemptTimeout: DefaultAIAttemptTimeout,
 		Random:           cryptoSource{},
 		Now:              time.Now,
+		PoolTarget:       DefaultPoolTarget,
+		MaxDeals:         DefaultMaxDeals,
 	}
 }
 
@@ -46,10 +53,15 @@ func (s *Service) CreateGame(ctx context.Context, host Player, pointsPerCoin int
 	if pointsPerCoin <= 0 {
 		return View{}, ErrInvalidRate
 	}
+	if !host.HandLayout.Valid() {
+		return View{}, ErrInvalidHandLayout
+	}
 	if s.Wallet == nil {
 		return View{}, errors.New("preferans: coin wallet is not configured")
 	}
 	host.Kind = PlayerHuman
+	host.HandLayout = effectiveHandLayout(host.HandLayout)
+	host.Locale = normalizeLocale(host.Locale)
 	host.MaxStakeCoins = DefaultMaxStakeCoins
 	host.Ready = false
 	if err := s.Wallet.EnsureDailyAllowance(ctx, host.UserID); err != nil {
@@ -96,22 +108,26 @@ func (s *Service) AddRobot(ctx context.Context, gameID, hostUserID string, kind 
 			return ErrLobbyFull
 		}
 		number := len(game.Players)
-		player := Player{Kind: kind, MaxStakeCoins: RobotMaxStakeCoins, Ready: true}
+		player := Player{
+			Kind:          kind,
+			HandLayout:    DefaultHandLayout,
+			MaxStakeCoins: RobotMaxStakeCoins,
+			Ready:         true,
+		}
 		switch kind {
 		case PlayerRandom:
 			player.UserID = fmt.Sprintf("robot:random:%d", number)
-			player.Name = "🎲 Random"
 		case PlayerAI:
 			if model != ModelHaiku && model != ModelSonnet && model != ModelOpus {
 				return fmt.Errorf("unknown AI model %q", model)
 			}
 			player.UserID = fmt.Sprintf("robot:%s:%d", model, number)
-			player.Name = "🤖 " + strings.ToUpper(string(model[:1])) + string(model[1:])
 			player.AIModel = model
 		default:
 			return fmt.Errorf("unsupported robot kind %q", kind)
 		}
 		game.Players = append(game.Players, player)
+		normalizeRobotNames(game.Players)
 		game.UpdatedAt = s.Now().UTC()
 		return nil
 	})
@@ -133,6 +149,7 @@ func (s *Service) RemoveLastRobot(ctx context.Context, gameID, hostUserID string
 			return ErrPlayerNotFound
 		}
 		game.Players = game.Players[:len(game.Players)-1]
+		normalizeRobotNames(game.Players)
 		game.UpdatedAt = s.Now().UTC()
 		return nil
 	})
@@ -244,6 +261,9 @@ func (s *Service) JoinInvite(ctx context.Context, inviteID, token string, player
 	if s.Invites == nil {
 		return View{}, errors.New("preferans: invitus is not configured")
 	}
+	if !player.HandLayout.Valid() {
+		return View{}, ErrInvalidHandLayout
+	}
 	gameID, err := s.Invites.Resolve(ctx, inviteID, token)
 	if err != nil {
 		return View{}, err
@@ -255,6 +275,8 @@ func (s *Service) JoinInvite(ctx context.Context, inviteID, token string, player
 		return View{}, fmt.Errorf("grant game coins: %w", err)
 	}
 	player.Kind = PlayerHuman
+	player.HandLayout = effectiveHandLayout(player.HandLayout)
+	player.Locale = normalizeLocale(player.Locale)
 	player.MaxStakeCoins = DefaultMaxStakeCoins
 	player.Ready = false
 	record, err := s.Store.Update(ctx, gameID, func(game *GameRecord) error {
@@ -290,7 +312,98 @@ func (s *Service) JoinInvite(ctx context.Context, inviteID, token string, player
 	return viewFor(record, player.UserID)
 }
 
-func (s *Service) SetPlayerMessage(ctx context.Context, gameID, userID string, chatID int64, messageID int) (View, error) {
+// ResolveInviteShare returns fresh table data and the private deep-link
+// credential only to the current lobby host. Inline-query text stays opaque:
+// it carries the invite ID, while this server-side resolution supplies token.
+func (s *Service) ResolveInviteShare(
+	ctx context.Context,
+	inviteID, ownerUserID string,
+) (InviteShare, View, error) {
+	if s.Invites == nil {
+		return InviteShare{}, View{}, errors.New("preferans: invitus is not configured")
+	}
+	share, err := s.Invites.ResolveForOwner(ctx, inviteID, ownerUserID)
+	if err != nil {
+		return InviteShare{}, View{}, err
+	}
+	// Keep the business association separate from the public inline query:
+	// adapter validation gives us a Preferans game ID, while the game record
+	// proves the querying Telegram user is still the lobby host.
+	if err = s.expireLobbyIfDue(ctx, share.GameID); err != nil {
+		return InviteShare{}, View{}, err
+	}
+	game, err := s.Store.Get(ctx, share.GameID)
+	if err != nil {
+		return InviteShare{}, View{}, err
+	}
+	if err = requireLobbyHost(&game, ownerUserID); err != nil {
+		return InviteShare{}, View{}, err
+	}
+	if len(game.Players) >= preferans.PlayerCount {
+		return InviteShare{}, View{}, ErrLobbyFull
+	}
+	view, err := viewFor(game, ownerUserID)
+	if err != nil {
+		return InviteShare{}, View{}, err
+	}
+	return share, view, nil
+}
+
+// RegisterInviteInlineMessage durably associates Telegram's opaque
+// inline_message_id with the underlying invite/game. ChosenInlineResult has no
+// destination chat ID, and none is needed to edit an inline message later.
+func (s *Service) RegisterInviteInlineMessage(
+	ctx context.Context,
+	inviteID, ownerUserID, inlineMessageID, locale string,
+) (View, error) {
+	if s.Invites == nil {
+		return View{}, errors.New("preferans: invitus is not configured")
+	}
+	if inviteID == "" || ownerUserID == "" || inlineMessageID == "" {
+		return View{}, ErrInviteInvalid
+	}
+	share, err := s.Invites.ResolveForOwner(ctx, inviteID, ownerUserID)
+	if err != nil {
+		return View{}, err
+	}
+	record, err := s.Store.Update(ctx, share.GameID, func(game *GameRecord) error {
+		if game.HostUserID != ownerUserID {
+			return ErrInviteNotOwner
+		}
+		inlineInvite := InlineInvite{
+			InviteID:        inviteID,
+			InlineMessageID: inlineMessageID,
+			Locale:          normalizeLocale(locale),
+		}
+		for i := range game.InlineInvites {
+			if game.InlineInvites[i].InlineMessageID == inlineMessageID {
+				game.InlineInvites[i] = inlineInvite
+				game.UpdatedAt = s.Now().UTC()
+				return nil
+			}
+		}
+		if len(game.InlineInvites) >= maxInlineInvitesPerGame {
+			copy(game.InlineInvites, game.InlineInvites[1:])
+			game.InlineInvites[len(game.InlineInvites)-1] = inlineInvite
+		} else {
+			game.InlineInvites = append(game.InlineInvites, inlineInvite)
+		}
+		game.UpdatedAt = s.Now().UTC()
+		return nil
+	})
+	if err != nil {
+		return View{}, err
+	}
+	return viewFor(record, ownerUserID)
+}
+
+func (s *Service) SetPlayerMessage(
+	ctx context.Context,
+	gameID, userID string,
+	chatID int64,
+	messageID int,
+	locale string,
+) (View, error) {
 	if err := s.expireLobbyIfDue(ctx, gameID); err != nil {
 		return View{}, err
 	}
@@ -304,6 +417,40 @@ func (s *Service) SetPlayerMessage(ctx context.Context, gameID, userID string, c
 		}
 		game.Players[seat].ChatID = chatID
 		game.Players[seat].MessageID = messageID
+		switch {
+		case strings.TrimSpace(locale) != "":
+			game.Players[seat].Locale = normalizeLocale(locale)
+		case game.Players[seat].Locale == "":
+			game.Players[seat].Locale = LocaleEnglish
+		case !validLocale(game.Players[seat].Locale):
+			game.Players[seat].Locale = normalizeLocale(game.Players[seat].Locale)
+		}
+		game.UpdatedAt = s.Now().UTC()
+		return nil
+	})
+	if err != nil {
+		return View{}, err
+	}
+	return viewFor(record, userID)
+}
+
+// SetHandLayout updates only the requesting player's presentation preference.
+// It remains available after the lobby starts and does not mutate engine state
+// or reset a running move timer.
+func (s *Service) SetHandLayout(
+	ctx context.Context,
+	gameID, userID string,
+	layout HandLayout,
+) (View, error) {
+	if !layout.Valid() || layout == "" {
+		return View{}, ErrInvalidHandLayout
+	}
+	record, err := s.Store.Update(ctx, gameID, func(game *GameRecord) error {
+		seat := playerSeat(game.Players, userID)
+		if seat < 0 || !game.Players[seat].IsHuman() {
+			return ErrPlayerNotFound
+		}
+		game.Players[seat].HandLayout = layout
 		game.UpdatedAt = s.Now().UTC()
 		return nil
 	})
@@ -325,6 +472,9 @@ func (s *Service) StartGame(ctx context.Context, gameID, hostUserID string) (Vie
 		return View{}, ErrNotHost
 	}
 	if game.Started {
+		if err = s.scheduleActiveGameExpiry(ctx, game); err != nil {
+			return View{}, err
+		}
 		return s.GetView(ctx, gameID, hostUserID)
 	}
 	if effectiveLifecycle(game) != LifecycleLobby {
@@ -363,7 +513,15 @@ func (s *Service) startReservedGame(ctx context.Context, gameID string) error {
 	if err != nil {
 		return err
 	}
-	engine, err := preferans.NewGame(deck, 10, 100)
+	poolTarget := s.PoolTarget
+	if poolTarget <= 0 {
+		poolTarget = DefaultPoolTarget
+	}
+	maxDeals := s.MaxDeals
+	if maxDeals <= 0 {
+		maxDeals = DefaultMaxDeals
+	}
+	engine, err := preferans.NewGame(deck, poolTarget, maxDeals)
 	if err != nil {
 		return err
 	}
@@ -385,28 +543,34 @@ func (s *Service) startReservedGame(ctx context.Context, gameID string) error {
 		current.Lifecycle = LifecycleActive
 		current.LobbyExpiresAt = time.Time{}
 		current.ReservationError = ""
-		current.UpdatedAt = s.Now().UTC()
+		now := s.Now().UTC()
+		refreshActiveGameExpiry(current, now)
+		current.UpdatedAt = now
 		return nil
 	})
 	if err != nil {
 		return err
 	}
-	if err = s.advanceRobots(ctx, gameID); err != nil {
-		return err
-	}
-	if err = s.armTurnTimer(ctx, gameID); err != nil {
-		return err
-	}
-	return nil
+	return s.ResumeGame(ctx, gameID)
 }
 
-func (s *Service) Act(ctx context.Context, gameID, userID, actionID string) (View, error) {
+func (s *Service) Act(
+	ctx context.Context,
+	gameID, userID, actionID string,
+	expectedTurnNonce int64,
+) (View, error) {
 	action, err := preferans.ParseActionID(actionID)
 	if err != nil {
 		return View{}, err
 	}
+	if err = s.expireActiveGameIfDue(ctx, gameID); err != nil {
+		return View{}, err
+	}
 	_, err = s.Store.Update(ctx, gameID, func(game *GameRecord) error {
-		if !game.Started {
+		if !game.Started || effectiveLifecycle(*game) != LifecycleActive {
+			if game.Started {
+				return ErrGameClosed
+			}
 			return ErrNotInLobby
 		}
 		seat := playerSeat(game.Players, userID)
@@ -416,30 +580,58 @@ func (s *Service) Act(ctx context.Context, gameID, userID, actionID string) (Vie
 		if !game.Players[seat].IsHuman() {
 			return ErrPlayerNotFound
 		}
+		if game.TurnNonce != expectedTurnNonce {
+			return ErrStaleAction
+		}
 		if err := game.Engine.Apply(seat, action); err != nil {
 			return err
 		}
 		game.TurnNonce++
 		game.TurnDeadline = time.Time{}
-		game.UpdatedAt = s.Now().UTC()
+		// A fallback warning survives the whole adjacent robot chain and is
+		// visible on the human's current card. Their next successful move is
+		// the bounded acknowledgement boundary.
+		game.LastAIWarning = ""
+		game.LastAIWarningData = nil
+		now := s.Now().UTC()
+		refreshActiveGameExpiry(game, now)
+		game.UpdatedAt = now
 		return nil
 	})
 	if err != nil {
 		return View{}, err
 	}
-	if err = s.advanceRobots(ctx, gameID); err != nil {
-		return View{}, err
+	resumeErr := s.ResumeGame(ctx, gameID)
+	view, viewErr := s.loadView(ctx, gameID, userID)
+	if viewErr != nil {
+		return View{}, viewErr
 	}
-	if err = s.armTurnTimer(ctx, gameID); err != nil {
-		return View{}, err
+	if resumeErr != nil {
+		// The submitted action is already durable. Return its current view
+		// together with the retryable follow-up error so a host can refresh
+		// every player's card and enqueue ResumeGame without replaying it.
+		return view, fmt.Errorf(
+			"%w: resume committed preferans action: %w",
+			ErrProgressPending,
+			resumeErr,
+		)
 	}
-	return s.GetView(ctx, gameID, userID)
+	return view, nil
 }
 
 func (s *Service) GetView(ctx context.Context, gameID, userID string) (View, error) {
 	// Expiry/refund failures are represented durably in EconomyWarning. Reads
 	// must remain available so players can see that compensation is pending.
 	_ = s.expireLobbyIfDue(ctx, gameID)
+	_ = s.expireActiveGameIfDue(ctx, gameID)
+	// Reads are also a safe recovery edge for a committed action whose robot
+	// continuation or durable timer scheduling failed. Keep the read itself
+	// available; hosts that need the error call ResumeGame explicitly.
+	_ = s.ResumeGame(ctx, gameID)
+	return s.loadView(ctx, gameID, userID)
+}
+
+func (s *Service) loadView(ctx context.Context, gameID, userID string) (View, error) {
 	record, err := s.Store.Get(ctx, gameID)
 	if err != nil {
 		return View{}, err
@@ -450,6 +642,8 @@ func (s *Service) GetView(ctx context.Context, gameID, userID string) (View, err
 func (s *Service) HumanViews(ctx context.Context, gameID string) ([]View, error) {
 	// Keep cards refreshable while an expired lobby's refund is retrying.
 	_ = s.expireLobbyIfDue(ctx, gameID)
+	_ = s.expireActiveGameIfDue(ctx, gameID)
+	_ = s.ResumeGame(ctx, gameID)
 	record, err := s.Store.Get(ctx, gameID)
 	if err != nil {
 		return nil, err
@@ -497,6 +691,48 @@ func requireMutableLobbyHost(game *GameRecord, userID string) error {
 		}
 	}
 	return nil
+}
+
+func normalizeRobotNames(players []Player) {
+	randomIndex := 0
+	aiCounts := make(map[AIModel]int, 3)
+	for _, player := range players {
+		if player.Kind == PlayerAI {
+			aiCounts[player.AIModel]++
+		}
+	}
+	aiIndexes := make(map[AIModel]int, len(aiCounts))
+	for i := range players {
+		player := &players[i]
+		switch player.Kind {
+		case PlayerRandom:
+			randomIndex++
+			switch randomIndex {
+			case 1:
+				player.Name = "Randomer"
+			case 2:
+				player.Name = "Randomus"
+			default:
+				player.Name = fmt.Sprintf("Random %d", randomIndex)
+			}
+		case PlayerAI:
+			baseName := aiModelName(player.AIModel)
+			if aiCounts[player.AIModel] <= 1 {
+				player.Name = baseName
+				continue
+			}
+			aiIndexes[player.AIModel]++
+			player.Name = fmt.Sprintf("%s %d", baseName, aiIndexes[player.AIModel])
+		}
+	}
+}
+
+func aiModelName(model AIModel) string {
+	value := string(model)
+	if value == "" {
+		return "AI"
+	}
+	return strings.ToUpper(value[:1]) + value[1:]
 }
 
 type cryptoSource struct{}

@@ -7,7 +7,10 @@ import (
 	"fmt"
 )
 
-const PlayerCount = 3
+const (
+	PlayerCount          = 3
+	MaxDealHistoryLength = 12
+)
 
 type Phase string
 
@@ -64,12 +67,38 @@ type PlayedCard struct {
 	Card Card `json:"card"`
 }
 
+// DealEndReason is stable game-domain data. Presentation layers turn it into
+// complete localized sentences instead of persisting player-facing prose.
+type DealEndReason string
+
+const (
+	DealEndAllTricksPlayed   DealEndReason = "all_tricks_played"
+	DealEndDefendersPassed   DealEndReason = "defenders_passed"
+	DealEndHalfWhistAccepted DealEndReason = "half_whist_accepted"
+	// DealEndCompleted is the safe compatibility fallback for an old or
+	// unrecognized persisted Description.
+	DealEndCompleted DealEndReason = "completed"
+)
+
+func (r DealEndReason) Valid() bool {
+	switch r {
+	case DealEndAllTricksPlayed, DealEndDefendersPassed, DealEndHalfWhistAccepted, DealEndCompleted:
+		return true
+	default:
+		return false
+	}
+}
+
 type DealSummary struct {
-	Deal        int      `json:"deal"`
-	Contract    Contract `json:"contract"`
-	Declarer    int      `json:"declarer"`
-	Tricks      [3]int   `json:"tricks"`
-	Description string   `json:"description"`
+	Deal     int           `json:"deal"`
+	Contract Contract      `json:"contract"`
+	Declarer int           `json:"declarer"`
+	Tricks   [3]int        `json:"tricks"`
+	Reason   DealEndReason `json:"reason,omitempty"`
+	// Description is read only for compatibility with games persisted before
+	// structured reasons were introduced. New deals never write it, and it is
+	// never exposed directly to players.
+	Description string `json:"description,omitempty"`
 }
 
 type Score struct {
@@ -103,10 +132,14 @@ type Game struct {
 	WhistMode WhistMode        `json:"whistMode,omitempty"`
 	// DefenseController is the sole whister who controls both defender hands
 	// in open play. It is -1 in closed play and on misère.
-	DefenseController  int     `json:"defenseController"`
-	OpenHands          [3]bool `json:"openHands,omitempty"`
-	HalfWhistOfferedBy int     `json:"halfWhistOfferedBy"`
-	HalfWhister        int     `json:"halfWhister"`
+	DefenseController int     `json:"defenseController"`
+	OpenHands         [3]bool `json:"openHands,omitempty"`
+	// MisereDefensePending records the one timing exception for open
+	// defense: when the declarer is forehand, defender hands stay closed
+	// until the declarer has made the first lead.
+	MisereDefensePending bool `json:"misereDefensePending,omitempty"`
+	HalfWhistOfferedBy   int  `json:"halfWhistOfferedBy"`
+	HalfWhister          int  `json:"halfWhister"`
 
 	Leader       int          `json:"leader"`
 	CurrentTrick []PlayedCard `json:"currentTrick,omitempty"`
@@ -117,6 +150,10 @@ type Game struct {
 	AllPassRun int          `json:"allPassRun"`
 	Scores     [3]Score     `json:"scores"`
 	LastDeal   *DealSummary `json:"lastDeal,omitempty"`
+	// DealHistory is stored in chronological order (oldest first). Keeping a
+	// bounded ledger makes recent table history durable without letting a long
+	// pool grow the persisted game record indefinitely.
+	DealHistory []DealSummary `json:"dealHistory,omitempty"`
 }
 
 func NewGame(deck []Card, poolTarget, maxDeals int) (Game, error) {
@@ -169,6 +206,7 @@ func (g *Game) StartNextDeal(deck []Card) error {
 	g.WhistMode = WhistModeNone
 	g.DefenseController = -1
 	g.OpenHands = [3]bool{}
+	g.MisereDefensePending = false
 	g.HalfWhistOfferedBy = -1
 	g.HalfWhister = -1
 	g.Hands = [3][]Card{}

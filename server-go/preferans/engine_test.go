@@ -83,35 +83,178 @@ func TestAllPassStartsPlay(t *testing.T) {
 	}
 }
 
-func TestAuctionAllowsAnyHigherContract(t *testing.T) {
+func TestAuctionOpeningIsStepwiseWithSeparateFirstCallMisere(t *testing.T) {
 	game, _ := NewGame(Deck(), 10, 100)
 	seat := game.Current
 	legal := game.LegalActions(seat)
-	for _, action := range legal {
-		if action.Type == ActionBid && !action.Contract.Valid() {
-			t.Fatalf("opening auction exposed invalid action %+v", action)
-		}
-	}
-	for _, want := range []Action{
+	want := []Action{
+		{Type: ActionPass},
 		{Type: ActionBid, Contract: GameContract(6, Spades)},
-		{Type: ActionBid, Contract: GameContract(8, NoTrump)},
 		{Type: ActionBid, Contract: Misere},
-		{Type: ActionBid, Contract: GameContract(10, NoTrump)},
-	} {
-		if !slices.Contains(legal, want) {
-			t.Errorf("opening legal actions do not contain %s", want.ID())
-		}
 	}
-
-	if err := game.Apply(seat, Action{Type: ActionBid, Contract: GameContract(8, Diamonds)}); err != nil {
+	if !slices.Equal(legal, want) {
+		t.Fatalf("opening legal actions = %v, want %v", legal, want)
+	}
+	jump := Action{Type: ActionBid, Contract: GameContract(6, Clubs)}
+	if err := game.Apply(seat, jump); !errors.Is(err, ErrIllegalAction) {
+		t.Fatalf("opening jump error = %v, want ErrIllegalAction", err)
+	}
+	if err := game.Apply(seat, Action{Type: ActionPass}); err != nil {
 		t.Fatal(err)
 	}
-	legal = game.LegalActions(game.Current)
-	if slices.Contains(legal, Action{Type: ActionBid, Contract: GameContract(8, Clubs)}) {
-		t.Fatal("a lower contract must not be legal")
+	if got := game.LegalActions(game.Current); !slices.Equal(got, want) {
+		t.Fatalf("first active bidder after forehand passes = %v, want %v",
+			got, want)
 	}
-	if !slices.Contains(legal, Action{Type: ActionBid, Contract: GameContract(10, NoTrump)}) {
-		t.Fatal("a bidder must be allowed to jump to any higher contract")
+}
+
+func TestAuctionNormalRaisesAreExactlyOneStep(t *testing.T) {
+	game, _ := NewGame(Deck(), 10, 100)
+	if err := game.Apply(game.Current, Action{
+		Type: ActionBid, Contract: GameContract(6, Spades),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	seat := game.Current
+	legal := game.LegalActions(seat)
+	for _, want := range []Action{
+		{Type: ActionPass},
+		{Type: ActionBid, Contract: GameContract(6, Clubs)},
+		{Type: ActionBid, Contract: Misere},
+	} {
+		if !slices.Contains(legal, want) {
+			t.Errorf("legal actions do not contain %s: %v", want.ID(), legal)
+		}
+	}
+	for _, jump := range []Action{
+		{Type: ActionBid, Contract: GameContract(6, Diamonds)},
+		{Type: ActionBid, Contract: GameContract(8, NoTrump)},
+		{Type: ActionBid, Contract: GameContract(10, NoTrump)},
+	} {
+		if slices.Contains(legal, jump) {
+			t.Errorf("stepwise auction exposed jump %s", jump.ID())
+		}
+		if err := game.Apply(seat, jump); !errors.Is(err, ErrIllegalAction) {
+			t.Errorf("jump %s error = %v, want ErrIllegalAction", jump.ID(), err)
+		}
+	}
+}
+
+func TestAuctionMisereAndNormalLadderAroundEightNoTrump(t *testing.T) {
+	game, _ := NewGame(Deck(), 10, 100)
+	game.Current = 2
+	game.CurrentHand = 2
+	game.Auction = Auction{
+		Highest:       GameContract(8, NoTrump),
+		HighestBidder: 1,
+		Called:        [3]bool{true, true, false},
+	}
+	legal := game.LegalActions(2)
+	for _, want := range []Action{
+		{Type: ActionBid, Contract: Misere},
+		{Type: ActionBid, Contract: GameContract(9, Spades)},
+	} {
+		if !slices.Contains(legal, want) {
+			t.Errorf("8NT legal actions do not contain %s: %v", want.ID(), legal)
+		}
+	}
+	if slices.Contains(legal, Action{
+		Type: ActionBid, Contract: GameContract(9, Clubs),
+	}) {
+		t.Fatal("8NT auction exposed a jump beyond the next normal contract")
+	}
+
+	game.Auction.Highest = Misere
+	game.Auction.HighestBidder = 1
+	legal = game.LegalActions(2)
+	if slices.Contains(legal, Action{Type: ActionBid, Contract: Misere}) {
+		t.Fatal("misere must not be available as an equal hold")
+	}
+	if !slices.Contains(legal, Action{
+		Type: ActionBid, Contract: GameContract(9, Spades),
+	}) {
+		t.Fatalf("normal ladder after misere does not contain 9S: %v", legal)
+	}
+}
+
+func TestForehandMayHoldEqualGameContract(t *testing.T) {
+	game, _ := NewGame(Deck(), 10, 100)
+	forehand := game.Forehand
+	if err := game.Apply(forehand, Action{
+		Type: ActionBid, Contract: GameContract(6, Spades),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	equalContract := GameContract(6, Clubs)
+	if err := game.Apply(game.Current, Action{
+		Type: ActionBid, Contract: equalContract,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := game.Apply(game.Current, Action{Type: ActionPass}); err != nil {
+		t.Fatal(err)
+	}
+
+	equalHold := Action{Type: ActionBid, Contract: equalContract}
+	if !slices.Contains(game.LegalActions(forehand), equalHold) {
+		t.Fatalf("forehand legal actions do not contain equal game-contract hold %s",
+			equalHold.ID())
+	}
+	if err := game.Apply(forehand, equalHold); err != nil {
+		t.Fatalf("forehand equal game-contract hold was rejected: %v", err)
+	}
+}
+
+func TestForehandMayNotRepeatEqualMisere(t *testing.T) {
+	game, _ := NewGame(Deck(), 10, 100)
+	forehand := game.Forehand
+	if err := game.Apply(forehand, Action{
+		Type: ActionBid, Contract: GameContract(6, Spades),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := game.Apply(game.Current, Action{Type: ActionBid, Contract: Misere}); err != nil {
+		t.Fatal(err)
+	}
+	if err := game.Apply(game.Current, Action{Type: ActionPass}); err != nil {
+		t.Fatal(err)
+	}
+
+	repeatedMisere := Action{Type: ActionBid, Contract: Misere}
+	if slices.Contains(game.LegalActions(forehand), repeatedMisere) {
+		t.Fatal("forehand legal actions contain an equal repeated misere")
+	}
+	if err := game.Apply(forehand, repeatedMisere); !errors.Is(err, ErrIllegalAction) {
+		t.Fatalf("repeated equal misere error = %v, want ErrIllegalAction", err)
+	}
+}
+
+func TestCabalMisereBidderCanOnlyPassAfterBeingOutbid(t *testing.T) {
+	game, _ := NewGame(Deck(), 10, 100)
+	misereBidder := game.Forehand
+	if err := game.Apply(misereBidder, Action{Type: ActionBid, Contract: Misere}); err != nil {
+		t.Fatal(err)
+	}
+	if err := game.Apply(game.Current, Action{
+		Type: ActionBid, Contract: GameContract(9, Spades),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := game.Apply(game.Current, Action{Type: ActionPass}); err != nil {
+		t.Fatal(err)
+	}
+
+	if got, want := game.LegalActions(misereBidder), []Action{{Type: ActionPass}}; !slices.Equal(got, want) {
+		t.Fatalf("outbid misere bidder legal actions = %v, want %v", got, want)
+	}
+	for _, normalBid := range []Action{
+		{Type: ActionBid, Contract: GameContract(9, Spades)},
+		{Type: ActionBid, Contract: GameContract(9, Clubs)},
+	} {
+		if err := game.Apply(misereBidder, normalBid); !errors.Is(err, ErrIllegalAction) {
+			t.Errorf("cabal conversion %s error = %v, want ErrIllegalAction",
+				normalBid.ID(), err)
+		}
 	}
 }
 
@@ -119,20 +262,22 @@ func TestSochiAllPassProgressionRaisesMinimumContract(t *testing.T) {
 	game, _ := NewGame(Deck(), 10, 100)
 	game.AllPassRun = 1
 	legal := game.LegalActions(game.Current)
-	if slices.Contains(legal, Action{Type: ActionBid, Contract: GameContract(6, Spades)}) {
-		t.Fatal("six-level game must not be available after an all-pass deal")
-	}
-	if !slices.Contains(legal, Action{Type: ActionBid, Contract: GameContract(7, Spades)}) {
-		t.Fatal("seven-level game must open after one all-pass deal")
+	if want := []Action{
+		{Type: ActionPass},
+		{Type: ActionBid, Contract: GameContract(7, Spades)},
+		{Type: ActionBid, Contract: Misere},
+	}; !slices.Equal(legal, want) {
+		t.Fatalf("after one all-pass legal actions = %v, want %v", legal, want)
 	}
 
 	game.AllPassRun = 2
 	legal = game.LegalActions(game.Current)
-	if slices.Contains(legal, Action{Type: ActionBid, Contract: GameContract(7, NoTrump)}) {
-		t.Fatal("seven-level game must not be available after two consecutive all-pass deals")
-	}
-	if !slices.Contains(legal, Action{Type: ActionBid, Contract: GameContract(8, Spades)}) {
-		t.Fatal("eight-level game must open after two consecutive all-pass deals")
+	if want := []Action{
+		{Type: ActionPass},
+		{Type: ActionBid, Contract: GameContract(8, Spades)},
+		{Type: ActionBid, Contract: Misere},
+	}; !slices.Equal(legal, want) {
+		t.Fatalf("after two all-pass legal actions = %v, want %v", legal, want)
 	}
 }
 
@@ -325,6 +470,57 @@ func TestMisereOpensDefenderHandsWithoutWhistAuction(t *testing.T) {
 	}
 }
 
+func TestForehandMisereOpensDefenseOnlyAfterDeclarerLeads(t *testing.T) {
+	deck := Deck()
+	game := Game{
+		Phase:              PhaseDiscarding,
+		Forehand:           0,
+		Current:            0,
+		CurrentHand:        0,
+		Declarer:           0,
+		Auction:            Auction{Highest: Misere, HighestBidder: 0},
+		Hands:              [3][]Card{append([]Card(nil), deck[:12]...), append([]Card(nil), deck[12:22]...), append([]Card(nil), deck[22:]...)},
+		DefenseController:  -1,
+		HalfWhistOfferedBy: -1,
+		HalfWhister:        -1,
+	}
+	for i := 0; i < 2; i++ {
+		if err := game.Apply(0, Action{
+			Type: ActionDiscard,
+			Card: game.Hands[0][0],
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !game.MisereDefensePending || game.OpenHands != [3]bool{} {
+		t.Fatalf("before lead pending=%v open=%v, want delayed defense",
+			game.MisereDefensePending, game.OpenHands)
+	}
+	for viewer := 0; viewer < PlayerCount; viewer++ {
+		for handSeat := 0; handSeat < PlayerCount; handSeat++ {
+			if got, want := game.HandIsVisibleTo(viewer, handSeat), viewer == handSeat; got != want {
+				t.Fatalf("before lead viewer=%d hand=%d visible=%v, want %v",
+					viewer, handSeat, got, want)
+			}
+		}
+	}
+
+	lead := Action{Type: ActionPlay, Card: game.Hands[0][0]}
+	if err := game.Apply(0, lead); err != nil {
+		t.Fatal(err)
+	}
+	if game.MisereDefensePending ||
+		game.OpenHands != [3]bool{false, true, true} {
+		t.Fatalf("after lead pending=%v open=%v",
+			game.MisereDefensePending, game.OpenHands)
+	}
+	if !game.HandIsVisibleTo(0, 1) ||
+		!game.HandIsVisibleTo(0, 2) ||
+		game.HandIsVisibleTo(1, 0) {
+		t.Fatal("after lead defenders must be open while declarer stays hidden")
+	}
+}
+
 func TestHalfWhistScoresWithoutArtificialPlay(t *testing.T) {
 	game := Game{
 		Phase:              PhaseWhisting,
@@ -335,6 +531,7 @@ func TestHalfWhistScoresWithoutArtificialPlay(t *testing.T) {
 		CurrentHand:        1,
 		Declarer:           0,
 		Contract:           GameContract(6, Spades),
+		AllPassRun:         2,
 		DefenseController:  -1,
 		HalfWhistOfferedBy: -1,
 		HalfWhister:        -1,
@@ -357,8 +554,68 @@ func TestHalfWhistScoresWithoutArtificialPlay(t *testing.T) {
 	if game.Phase != PhaseBetweenDeals {
 		t.Fatalf("accepted half-whist phase=%s", game.Phase)
 	}
+	if game.Tricks != [3]int{} || game.LastDeal == nil || game.LastDeal.Tricks != [3]int{} {
+		t.Fatalf("accepted half-whist fabricated tricks: game=%v summary=%+v",
+			game.Tricks, game.LastDeal)
+	}
 	if game.Scores[0].Pool != 2 || game.Scores[2].Whists[0] != 4 {
 		t.Fatalf("half-whist score declarer=%+v defender=%+v", game.Scores[0], game.Scores[2])
+	}
+	if game.AllPassRun != 0 {
+		t.Fatalf("accepted half-whist normal game left all-pass run at %d", game.AllPassRun)
+	}
+}
+
+func TestDefendersPassScoresMadeContractWithoutFabricatingTricks(t *testing.T) {
+	game := Game{
+		Phase:              PhaseWhisting,
+		Deal:               1,
+		PoolTarget:         10,
+		MaxDeals:           100,
+		Current:            1,
+		CurrentHand:        1,
+		Declarer:           0,
+		Contract:           GameContract(6, Spades),
+		AllPassRun:         2,
+		DefenseController:  -1,
+		HalfWhistOfferedBy: -1,
+		HalfWhister:        -1,
+	}
+	if err := game.Apply(1, Action{Type: ActionPass}); err != nil {
+		t.Fatal(err)
+	}
+	if err := game.Apply(2, Action{Type: ActionPass}); err != nil {
+		t.Fatal(err)
+	}
+	if game.Scores[0].Pool != ContractValue(game.Contract) {
+		t.Fatalf("declarer pool = %d, want made contract value %d",
+			game.Scores[0].Pool, ContractValue(game.Contract))
+	}
+	if game.AllPassRun != 0 {
+		t.Fatalf("defenders-passed normal game left all-pass run at %d", game.AllPassRun)
+	}
+	if game.Tricks != [3]int{} || game.LastDeal == nil || game.LastDeal.Tricks != [3]int{} {
+		t.Fatalf("defenders-passed deal fabricated tricks: game=%v summary=%+v",
+			game.Tricks, game.LastDeal)
+	}
+	if game.LastDeal.Reason != DealEndDefendersPassed {
+		t.Fatalf("deal reason = %q, want %q", game.LastDeal.Reason, DealEndDefendersPassed)
+	}
+}
+
+func TestPoolSurplusCannotCreateNegativeMountain(t *testing.T) {
+	game := Game{PoolTarget: 10}
+	game.Scores[0].Pool = 9
+	game.Scores[1].Pool = 10
+	game.Scores[2].Pool = 10
+
+	game.addPool(0, 2)
+
+	if game.Scores[0].Pool != 10 || game.Scores[0].Mountain != 0 {
+		t.Fatalf("closed-pool surplus produced score %+v", game.Scores[0])
+	}
+	if points := game.FinalPoints(); points != [3]int{} {
+		t.Fatalf("surplus with no mountain fabricated final points %v", points)
 	}
 }
 
@@ -373,7 +630,7 @@ func TestMaxDealsNeverForcesPrematureSettlement(t *testing.T) {
 		Tricks:     [3]int{6, 2, 2},
 		Whists:     [3]WhistDecision{WhistUndecided, WhistPlay, WhistPlay},
 	}
-	if err := game.finishDeal("test"); err != nil {
+	if err := game.finishDeal(DealEndCompleted); err != nil {
 		t.Fatal(err)
 	}
 	if game.Phase != PhaseBetweenDeals {
@@ -406,6 +663,41 @@ func TestPointsToCappedCoinsCannotLoseMoreThanReservedStake(t *testing.T) {
 	}
 	if totalPayout != 150 {
 		t.Fatalf("payout=%d, want complete 150 coin pot", totalPayout)
+	}
+}
+
+func TestPointsToCappedCoinsForLiableSeatsIgnoresHouseBackedRobotLoss(t *testing.T) {
+	got := PointsToCappedCoinsForLiableSeats(
+		[3]int{-5, 20, -15},
+		1,
+		10,
+		[3]bool{true, true, false},
+	)
+	want := [3]int{-5, 20, -15}
+	if got != want {
+		t.Fatalf("coin deltas = %v, want unchanged house-backed result %v", got, want)
+	}
+	if got[0]+got[1]+got[2] != 0 {
+		t.Fatalf("coin deltas are not zero sum: %v", got)
+	}
+}
+
+func TestPointsToCappedCoinsForLiableSeatsScalesExcessiveHumanLoss(t *testing.T) {
+	got := PointsToCappedCoinsForLiableSeats(
+		[3]int{-15, 20, -5},
+		1,
+		10,
+		[3]bool{true, true, false},
+	)
+	want := [3]int{-10, 13, -3}
+	if got != want {
+		t.Fatalf("coin deltas = %v, want stake-scaled result %v", got, want)
+	}
+	if got[0]+got[1]+got[2] != 0 {
+		t.Fatalf("coin deltas are not zero sum: %v", got)
+	}
+	if got[0] < -10 {
+		t.Fatalf("human loss %d exceeds reserved stake", -got[0])
 	}
 }
 

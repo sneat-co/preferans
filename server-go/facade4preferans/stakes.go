@@ -163,7 +163,7 @@ func (s *Service) reserveAgreedStake(ctx context.Context, snapshot GameRecord) (
 			return current, ErrInvalidStake
 		}
 		expiresAt := s.Now().UTC().Add(ReservedLobbyLifetime)
-		current, err := s.Store.Update(ctx, current.ID, func(game *GameRecord) error {
+		current, err = s.Store.Update(ctx, current.ID, func(game *GameRecord) error {
 			if game.Started ||
 				effectiveLifecycle(*game) != LifecycleLobby ||
 				!allPlayersReady(*game) ||
@@ -181,7 +181,13 @@ func (s *Service) reserveAgreedStake(ctx context.Context, snapshot GameRecord) (
 		if err != nil {
 			return GameRecord{}, err
 		}
-		_ = s.scheduleLobbyExpiry(ctx, current)
+	}
+	// The shortened lease is the recovery boundary for every ambiguous or
+	// partial debit. Do not touch a wallet until its expiry delivery is
+	// durably accepted. Retrying ReservationReserving repeats this enqueue;
+	// stale deliveries are repaired by RunLobbyExpiry.
+	if err = s.scheduleLobbyExpiry(ctx, current); err != nil {
+		return GameRecord{}, fmt.Errorf("schedule reserved preferans lobby expiry: %w", err)
 	}
 
 	stake := current.IntendedStakeCoins

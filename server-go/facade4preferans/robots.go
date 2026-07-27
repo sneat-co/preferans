@@ -23,6 +23,9 @@ func (s *Service) advanceRobots(ctx context.Context, gameID string) error {
 		if err != nil {
 			return err
 		}
+		if effectiveLifecycle(record) != LifecycleActive {
+			return ErrGameClosed
+		}
 		if record.Engine.Phase == preferans.PhaseFinished {
 			return s.settleFinishedGame(ctx, record)
 		}
@@ -39,7 +42,9 @@ func (s *Service) advanceRobots(ctx context.Context, gameID string) error {
 				if err := current.Engine.StartNextDeal(deck); err != nil {
 					return err
 				}
-				current.UpdatedAt = s.Now().UTC()
+				now := s.Now().UTC()
+				refreshActiveGameExpiry(current, now)
+				current.UpdatedAt = now
 				return nil
 			})
 			if err == ErrConcurrentUpdate {
@@ -71,8 +76,14 @@ func (s *Service) advanceRobots(ctx context.Context, gameID string) error {
 			if err := current.Engine.Apply(seat, action); err != nil {
 				return err
 			}
-			current.LastAIWarning = warning
-			current.UpdatedAt = s.Now().UTC()
+			if !warning.Empty() {
+				current.LastAIWarning = ""
+				warningCopy := warning
+				current.LastAIWarningData = &warningCopy
+			}
+			now := s.Now().UTC()
+			refreshActiveGameExpiry(current, now)
+			current.UpdatedAt = now
 			return nil
 		})
 		if err == ErrConcurrentUpdate {
@@ -85,11 +96,15 @@ func (s *Service) advanceRobots(ctx context.Context, gameID string) error {
 	return errors.New("preferans: robot advance exceeded safety limit")
 }
 
-func (s *Service) chooseRobotAction(ctx context.Context, record GameRecord, seat int) (preferans.Action, string, error) {
+func (s *Service) chooseRobotAction(
+	ctx context.Context,
+	record GameRecord,
+	seat int,
+) (preferans.Action, AIWarning, error) {
 	player := record.Players[seat]
 	if player.Kind == PlayerRandom {
 		action, err := s.randomLegalAction(record.Engine, seat)
-		return action, "", err
+		return action, AIWarning{}, err
 	}
 	return s.chooseAIAction(ctx, record, seat)
 }
@@ -106,9 +121,13 @@ func (s *Service) randomLegalAction(game preferans.Game, seat int) (preferans.Ac
 	return legal[index], nil
 }
 
-func (s *Service) chooseAIAction(ctx context.Context, record GameRecord, seat int) (preferans.Action, string, error) {
+func (s *Service) chooseAIAction(
+	ctx context.Context,
+	record GameRecord,
+	seat int,
+) (preferans.Action, AIWarning, error) {
 	if s.AI == nil {
-		return preferans.Action{}, "", ErrAIUnavailable
+		return preferans.Action{}, AIWarning{}, ErrAIUnavailable
 	}
 	player := record.Players[seat]
 	var feedback []string
@@ -148,21 +167,23 @@ func (s *Service) chooseAIAction(ctx context.Context, record GameRecord, seat in
 			feedback = append(feedback, err.Error())
 			continue
 		}
-		return action, "", nil
+		return action, AIWarning{}, nil
 	}
 	fallback, err := s.randomLegalAction(record.Engine, seat)
 	if err != nil {
-		return preferans.Action{}, "", err
+		return preferans.Action{}, AIWarning{}, err
 	}
-	warning := fmt.Sprintf("%s AI failed to provide a legal move after %d attempts; random legal fallback used",
-		player.AIModel, maxAIValidationAttempts)
+	warning := AIWarning{
+		Code:     AIWarningInvalidResponses,
+		Model:    player.AIModel,
+		Attempts: maxAIValidationAttempts,
+	}
+	if warning.Model == "" {
+		warning.Model = ModelHaiku
+	}
 	if transportFailures > 0 {
-		warning = fmt.Sprintf(
-			"%s AI had %d transport/timeout failures in %d attempts; random legal fallback used",
-			player.AIModel,
-			transportFailures,
-			maxAIValidationAttempts,
-		)
+		warning.Code = AIWarningTransportFailures
+		warning.TransportFailures = transportFailures
 	}
 	return fallback, warning, nil
 }
@@ -225,14 +246,20 @@ func (s *Service) RetrySettlement(ctx context.Context, gameID string) error {
 		}
 		if effectiveSettlementStatus(*current) == SettlementNone {
 			points := current.Engine.FinalPoints()
-			current.CoinDeltas = preferans.PointsToCappedCoins(
+			var liableSeats [preferans.PlayerCount]bool
+			for seat, player := range current.Players {
+				liableSeats[seat] = player.IsHuman()
+			}
+			current.CoinDeltas = preferans.PointsToCappedCoinsForLiableSeats(
 				points,
 				current.PointsPerCoin,
 				current.StakeCoins,
+				liableSeats,
 			)
 			current.SettlementStatus = SettlementPending
 		}
 		current.Lifecycle = LifecycleFinished
+		current.ActiveExpiresAt = time.Time{}
 		current.SettlementError = ""
 		current.UpdatedAt = s.Now().UTC()
 		return nil
@@ -293,6 +320,7 @@ func (s *Service) RetrySettlement(ctx context.Context, gameID string) error {
 		current.SettlementError = ""
 		current.Settled = true
 		current.Lifecycle = LifecycleFinished
+		current.ActiveExpiresAt = time.Time{}
 		current.UpdatedAt = s.Now().UTC()
 		return nil
 	})
