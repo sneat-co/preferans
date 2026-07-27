@@ -3,6 +3,9 @@
 Private, host-agnostic Preferans engine and application facade used by Sneat
 game clients.
 
+The normative rules and lifecycle contract is the
+[SpecScore Preferans Rules feature](spec/features/preferans-rules/README.md).
+
 The initial rules profile is three-player Sochi Preferans:
 
 - 32-card deck, ten cards per player and a two-card talon

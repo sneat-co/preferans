@@ -94,8 +94,7 @@ func (g *Game) applyWhist(seat int, action Action) error {
 			g.HalfWhister = halfWhister
 			g.Whists[seat] = WhistPass
 			g.Whists[halfWhister] = WhistPass
-			g.Tricks[g.Declarer] = g.Contract.Level
-			return g.finishDeal("The defenders accepted a half-whist; the contract scores without play.")
+			return g.finishMadeDealWithoutPlay(DealEndHalfWhistAccepted)
 		}
 		g.Whists[seat] = WhistPlay
 		g.Whists[halfWhister] = WhistPass
@@ -120,8 +119,7 @@ func (g *Game) applyWhist(seat int, action Action) error {
 		}
 	}
 	if g.whistCount() == 0 && g.Contract.Level < 10 {
-		g.Tricks[g.Declarer] = g.Contract.Level
-		return g.finishDeal("Both defenders passed; the contract scores without play.")
+		return g.finishMadeDealWithoutPlay(DealEndDefendersPassed)
 	}
 	if g.whistCount() == 1 {
 		whister := g.defenders()[0]
@@ -148,6 +146,7 @@ func (g *Game) startWhistModeChoice(whister int) error {
 func (g *Game) applyWhistMode(seat int, action Action) error {
 	g.DefenseController = -1
 	g.OpenHands = [3]bool{}
+	g.MisereDefensePending = false
 	switch action.Type {
 	case ActionOpenWhist:
 		g.WhistMode = WhistModeOpen
@@ -167,10 +166,18 @@ func (g *Game) applyWhistMode(seat int, action Action) error {
 func (g *Game) startMiserePlay() {
 	g.WhistMode = WhistModeOpen
 	g.DefenseController = -1
+	g.OpenHands = [3]bool{}
+	g.MisereDefensePending = g.Declarer == g.Forehand
+	if !g.MisereDefensePending {
+		g.openDefenderHands()
+	}
+	g.startPlay()
+}
+
+func (g *Game) openDefenderHands() {
 	for _, defender := range g.defenders() {
 		g.OpenHands[defender] = true
 	}
-	g.startPlay()
 }
 
 func (g *Game) startPlay() {
@@ -199,6 +206,16 @@ func (g *Game) applyCard(_ int, card Card) error {
 	}
 	g.Hands[handSeat] = hand
 	g.CurrentTrick = append(g.CurrentTrick, PlayedCard{Seat: handSeat, Card: card})
+	if g.MisereDefensePending &&
+		g.Contract.Kind == ContractMisere &&
+		handSeat == g.Declarer &&
+		len(g.CurrentTrick) == 1 {
+		// Standard open-defense timing: a forehand declarer leads without
+		// seeing the defenders' hands. They become open immediately after
+		// that lead, before the next player acts.
+		g.openDefenderHands()
+		g.MisereDefensePending = false
+	}
 	if len(g.CurrentTrick) < PlayerCount {
 		g.setPlayTurn(nextSeat(handSeat))
 		return nil
@@ -210,7 +227,7 @@ func (g *Game) applyCard(_ int, card Card) error {
 	g.CurrentTrick = nil
 	g.TrickNumber++
 	if g.TrickNumber == 10 {
-		return g.finishDeal("All ten tricks were played.")
+		return g.finishDeal(DealEndAllTricksPlayed)
 	}
 
 	if g.Contract.Kind == ContractAllPass && g.TrickNumber < 3 {

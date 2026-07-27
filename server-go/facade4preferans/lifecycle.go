@@ -10,9 +10,12 @@ import (
 )
 
 const (
-	DefaultLobbyLifetime  = 24 * time.Hour
-	ReservedLobbyLifetime = 15 * time.Minute
+	DefaultLobbyLifetime      = 24 * time.Hour
+	ReservedLobbyLifetime     = 15 * time.Minute
+	DefaultActiveGameLifetime = 7 * 24 * time.Hour
 )
+
+var errStaleActiveGameExpiry = errors.New("preferans: stale active-game expiry")
 
 func effectiveLifecycle(game GameRecord) GameLifecycle {
 	if game.Lifecycle != "" {
@@ -63,28 +66,149 @@ func (s *Service) scheduleLobbyExpiry(ctx context.Context, game GameRecord) erro
 	return nil
 }
 
+func refreshActiveGameExpiry(game *GameRecord, now time.Time) {
+	game.ActiveExpiryNonce++
+	game.ActiveExpiresAt = now.Add(DefaultActiveGameLifetime)
+}
+
+func (s *Service) scheduleCurrentActiveGameExpiry(ctx context.Context, gameID string) error {
+	game, err := s.Store.Get(ctx, gameID)
+	if err != nil {
+		return err
+	}
+	return s.scheduleActiveGameExpiry(ctx, game)
+}
+
+func (s *Service) scheduleActiveGameExpiry(ctx context.Context, game GameRecord) error {
+	if effectiveLifecycle(game) != LifecycleActive ||
+		game.Engine.IsFinished() ||
+		game.ActiveExpiresAt.IsZero() ||
+		s.ActiveScheduler == nil {
+		return nil
+	}
+	return s.ActiveScheduler.ScheduleActiveGameExpiry(
+		ctx,
+		game.ID,
+		game.ActiveExpiryNonce,
+		game.ActiveExpiresAt,
+	)
+}
+
 // RunLobbyExpiry is the stale-safe worker target for automatic lobby expiry.
-// An old task is a no-op after the deadline changes or the game starts.
+// Early or stale delivery repairs the current lease; a due current lease expires.
 func (s *Service) RunLobbyExpiry(
 	ctx context.Context,
 	gameID string,
-	expectedExpiry time.Time,
+	_ time.Time,
 ) error {
 	game, err := s.Store.Get(ctx, gameID)
 	if err != nil {
 		return err
+	}
+	if effectiveLifecycle(game) == LifecycleActive {
+		return s.scheduleActiveGameExpiry(ctx, game)
 	}
 	if effectiveLifecycle(game) == LifecycleExpired {
 		return s.RetryRefund(ctx, gameID)
 	}
 	if game.Started ||
 		effectiveLifecycle(game) != LifecycleLobby ||
-		game.LobbyExpiresAt.IsZero() ||
-		!game.LobbyExpiresAt.Equal(expectedExpiry) ||
-		s.Now().UTC().Before(game.LobbyExpiresAt) {
+		game.LobbyExpiresAt.IsZero() {
 		return nil
 	}
+	if s.Now().UTC().Before(game.LobbyExpiresAt) {
+		// Early and stale deliveries must leave a current durable delivery
+		// behind. This also repairs a failed enqueue when the reservation saga
+		// shortened the original lobby lease.
+		return s.scheduleLobbyExpiry(ctx, game)
+	}
+	// Once the current lease is due, expire it even if this delivery carried an
+	// older deadline. The current persisted deadline is authoritative.
 	return s.expireGame(ctx, game)
+}
+
+// RunActiveGameExpiry closes an unfinished game only when both the durable
+// inactivity nonce and deadline still match the delivered task. A stale or
+// early delivery repairs scheduling for the newest lease and performs no move.
+func (s *Service) RunActiveGameExpiry(
+	ctx context.Context,
+	gameID string,
+	expectedNonce int64,
+	expectedExpiry time.Time,
+) error {
+	game, err := s.Store.Get(ctx, gameID)
+	if err != nil {
+		return err
+	}
+	if effectiveLifecycle(game) == LifecycleExpired &&
+		game.CloseReason == CloseReasonGameInactivity {
+		return s.RetryRefund(ctx, gameID)
+	}
+	if effectiveLifecycle(game) != LifecycleActive || game.Engine.IsFinished() {
+		return nil
+	}
+	if game.ActiveExpiryNonce != expectedNonce ||
+		!game.ActiveExpiresAt.Equal(expectedExpiry) ||
+		s.Now().UTC().Before(game.ActiveExpiresAt) {
+		return s.scheduleActiveGameExpiry(ctx, game)
+	}
+	return s.expireActiveGame(ctx, game)
+}
+
+func (s *Service) expireActiveGameIfDue(ctx context.Context, gameID string) error {
+	game, err := s.Store.Get(ctx, gameID)
+	if err != nil {
+		return err
+	}
+	if effectiveLifecycle(game) == LifecycleExpired &&
+		game.CloseReason == CloseReasonGameInactivity {
+		return s.RetryRefund(ctx, gameID)
+	}
+	if effectiveLifecycle(game) != LifecycleActive ||
+		game.Engine.IsFinished() ||
+		game.ActiveExpiresAt.IsZero() ||
+		s.Now().UTC().Before(game.ActiveExpiresAt) {
+		return nil
+	}
+	return s.expireActiveGame(ctx, game)
+}
+
+func (s *Service) expireActiveGame(ctx context.Context, expected GameRecord) error {
+	_, err := s.Store.Update(ctx, expected.ID, func(game *GameRecord) error {
+		if effectiveLifecycle(*game) != LifecycleActive ||
+			game.Engine.IsFinished() ||
+			game.ActiveExpiryNonce != expected.ActiveExpiryNonce ||
+			!game.ActiveExpiresAt.Equal(expected.ActiveExpiresAt) ||
+			game.ActiveExpiresAt.IsZero() ||
+			s.Now().UTC().Before(game.ActiveExpiresAt) {
+			return errStaleActiveGameExpiry
+		}
+		now := s.Now().UTC()
+		game.Lifecycle = LifecycleExpired
+		game.CloseReason = CloseReasonGameInactivity
+		game.ClosedAt = now
+		game.ActiveExpiresAt = time.Time{}
+		game.TurnNonce++
+		game.TurnDeadline = time.Time{}
+		if anyStakeAttempted(game.StakeAttempted) || anyStakeReserved(game.StakeReserved) {
+			game.ReservationStatus = ReservationRefunding
+		} else {
+			game.ReservationStatus = ReservationRefunded
+		}
+		game.UpdatedAt = now
+		return nil
+	})
+	if errors.Is(err, errStaleActiveGameExpiry) {
+		latest, getErr := s.Store.Get(ctx, expected.ID)
+		if getErr != nil {
+			return getErr
+		}
+		return s.scheduleActiveGameExpiry(ctx, latest)
+	}
+	if err != nil {
+		return err
+	}
+	return s.RetryRefund(ctx, expected.ID)
 }
 
 func (s *Service) expireLobbyIfDue(ctx context.Context, gameID string) error {

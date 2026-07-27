@@ -4,16 +4,47 @@ package preferans
 
 import "fmt"
 
-func (g *Game) finishDeal(description string) error {
+func (g *Game) finishDeal(reason DealEndReason) error {
 	if err := g.scoreDeal(); err != nil {
 		return err
 	}
-	g.LastDeal = &DealSummary{
-		Deal:        g.Deal,
-		Contract:    g.Contract,
-		Declarer:    g.Declarer,
-		Tricks:      g.Tricks,
-		Description: description,
+	return g.completeDeal(reason)
+}
+
+func (g *Game) finishMadeDealWithoutPlay(reason DealEndReason) error {
+	if g.Contract.Kind != ContractGame {
+		return fmt.Errorf("%w: cannot settle contract %+v as a made game", ErrInvalidState, g.Contract)
+	}
+	g.AllPassRun = 0
+	value := ContractValue(g.Contract)
+	g.addPool(g.Declarer, value)
+	if g.HalfWhister >= 0 {
+		g.Scores[g.HalfWhister].Whists[g.Declarer] +=
+			value * (DefenderTarget(g.Contract) / 2)
+	}
+	return g.completeDeal(reason)
+}
+
+func (g *Game) completeDeal(reason DealEndReason) error {
+	if !reason.Valid() {
+		reason = DealEndCompleted
+	}
+	summary := DealSummary{
+		Deal:     g.Deal,
+		Contract: g.Contract,
+		Declarer: g.Declarer,
+		Tricks:   g.Tricks,
+		Reason:   reason,
+	}
+	// Seed the new ledger from the one summary available on a game persisted by
+	// an older release, then continue with the newly completed deal.
+	if len(g.DealHistory) == 0 && g.LastDeal != nil && g.LastDeal.Deal != summary.Deal {
+		g.DealHistory = append(g.DealHistory, *g.LastDeal)
+	}
+	g.LastDeal = &summary
+	g.DealHistory = append(g.DealHistory, summary)
+	if overflow := len(g.DealHistory) - MaxDealHistoryLength; overflow > 0 {
+		g.DealHistory = append([]DealSummary(nil), g.DealHistory[overflow:]...)
 	}
 	// A Sochi pool ends only when every player's pool reaches the agreed
 	// target. MaxDeals is retained as a compatibility/telemetry value, not a
@@ -130,7 +161,11 @@ func (g *Game) addPool(seat, amount int) {
 		}
 		if recipient < 0 {
 			// With every pool closed, surplus pool points cancel mountain.
-			g.Scores[seat].Mountain -= amount
+			if amount >= g.Scores[seat].Mountain {
+				g.Scores[seat].Mountain = 0
+			} else {
+				g.Scores[seat].Mountain -= amount
+			}
 			return
 		}
 		transfer := g.PoolTarget - g.Scores[recipient].Pool
@@ -218,14 +253,39 @@ func PointsToCoins(points [3]int, pointsPerCoin int) [3]int {
 }
 
 // PointsToCappedCoins converts the final zero-sum result to coin deltas while
-// capping every player's loss at the equal stake reserved before the game.
+// capping every seat's loss at the equal stake reserved before the game.
+//
+// This compatibility API treats every seat as stake-liable. Facades that mix
+// human and house-backed robot seats should use
+// PointsToCappedCoinsForLiableSeats so a robot loss does not unnecessarily
+// reduce a human player's valid winnings.
 func PointsToCappedCoins(points [3]int, pointsPerCoin, stakeCoins int) [3]int {
+	return PointsToCappedCoinsForLiableSeats(
+		points,
+		pointsPerCoin,
+		stakeCoins,
+		[3]bool{true, true, true},
+	)
+}
+
+// PointsToCappedCoinsForLiableSeats converts a zero-sum result to coin deltas
+// and scales the whole result only when a stake-liable seat would lose more
+// than the reserved stake. Non-liable seats are house-backed: their losses
+// remain part of the zero-sum result, but never trigger stake scaling.
+func PointsToCappedCoinsForLiableSeats(
+	points [3]int,
+	pointsPerCoin, stakeCoins int,
+	liableSeats [3]bool,
+) [3]int {
 	coins := PointsToCoins(points, pointsPerCoin)
 	if stakeCoins <= 0 {
 		return [3]int{}
 	}
 	largestLoss := 0
-	for _, value := range coins {
+	for seat, value := range coins {
+		if !liableSeats[seat] {
+			continue
+		}
 		if -value > largestLoss {
 			largestLoss = -value
 		}

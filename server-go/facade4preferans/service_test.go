@@ -59,6 +59,7 @@ func (w *fakeWallet) Award(_ context.Context, userID string, amount int, key str
 type fakeInvites struct {
 	gameID   string
 	accepted []string
+	shareErr error
 }
 
 func (f *fakeInvites) Mint(_ context.Context, gameID, _ string) (Invite, error) {
@@ -71,6 +72,16 @@ func (f *fakeInvites) Resolve(_ context.Context, inviteID, token string) (string
 		return "", fmt.Errorf("bad invite")
 	}
 	return f.gameID, nil
+}
+
+func (f *fakeInvites) ResolveForOwner(_ context.Context, inviteID, ownerUserID string) (InviteShare, error) {
+	if f.shareErr != nil {
+		return InviteShare{}, f.shareErr
+	}
+	if inviteID != "invite1" || ownerUserID != "host" {
+		return InviteShare{}, fmt.Errorf("bad owned invite")
+	}
+	return InviteShare{Invite: Invite{ID: inviteID, Token: "1234"}, GameID: f.gameID}, nil
 }
 
 func (f *fakeInvites) Accept(_ context.Context, _, _ string, userID string) error {
@@ -267,8 +278,87 @@ func TestAIThreeIllegalMovesFallsBackToLegalRandomMove(t *testing.T) {
 	if err = engine.ValidateAction(engine.Current, action); err != nil {
 		t.Fatalf("fallback action is illegal: %v", err)
 	}
-	if warning == "" {
+	if warning.Empty() {
 		t.Fatal("expected an AI fallback warning")
+	}
+	if warning.Code != AIWarningInvalidResponses ||
+		warning.Model != ModelHaiku ||
+		warning.Attempts != maxAIValidationAttempts ||
+		warning.TransportFailures != 0 {
+		t.Fatalf("structured invalid-response warning = %+v", warning)
+	}
+}
+
+func TestAIFallbackWarningSurvivesAdjacentRobotAndClearsAfterHumanProgress(t *testing.T) {
+	ctx := context.Background()
+	ai := &scriptedAI{responses: []string{
+		`{"action":"play:sA"}`,
+		`{"action":"play:sA"}`,
+		`{"action":"play:sA"}`,
+	}}
+	service, _, _ := newTestService(ai)
+	engine, err := preferans.NewGame(preferans.Deck(), 10, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := GameRecord{
+		ID: "warning-chain", HostUserID: "human", Started: true,
+		Lifecycle: LifecycleActive, PointsPerCoin: 10, Engine: engine,
+		Players: []Player{
+			{UserID: "human", Name: "Human", Kind: PlayerHuman, MaxStakeCoins: 50},
+			{UserID: "robot:haiku", Name: "Haiku", Kind: PlayerAI, AIModel: ModelHaiku, MaxStakeCoins: 100},
+			{UserID: "robot:random", Name: "Random", Kind: PlayerRandom, MaxStakeCoins: 100},
+		},
+	}
+	if err = service.Store.Create(ctx, record); err != nil {
+		t.Fatal(err)
+	}
+	if err = service.advanceRobots(ctx, record.ID); err != nil {
+		t.Fatal(err)
+	}
+	progressed, err := service.Store.Get(ctx, record.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if progressed.Engine.Current != 0 || len(progressed.Engine.Auction.History) != 2 {
+		t.Fatalf("robot chain did not stop at human: %+v", progressed.Engine.Auction)
+	}
+	if progressed.LastAIWarningData == nil ||
+		progressed.LastAIWarningData.Code != AIWarningInvalidResponses {
+		t.Fatalf("adjacent successful robot erased fallback warning: %+v",
+			progressed.LastAIWarningData)
+	}
+	humanView, err := viewFor(progressed, "human")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if humanView.LastAIWarning == nil {
+		t.Fatal("fallback warning is not visible on the human turn")
+	}
+
+	if _, err = service.Store.Update(ctx, record.ID, func(current *GameRecord) error {
+		current.Players[1].Kind = PlayerHuman
+		current.Players[2].Kind = PlayerHuman
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = service.Act(
+		ctx,
+		record.ID,
+		"human",
+		string(preferans.ActionPass),
+		progressed.TurnNonce,
+	); err != nil {
+		t.Fatal(err)
+	}
+	acknowledged, err := service.Store.Get(ctx, record.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if acknowledged.LastAIWarning != "" || acknowledged.LastAIWarningData != nil {
+		t.Fatalf("human progress did not clear bounded warning: legacy=%q structured=%+v",
+			acknowledged.LastAIWarning, acknowledged.LastAIWarningData)
 	}
 }
 
@@ -305,6 +395,47 @@ func TestFinishedGameSettlesHumansWithIdempotencyKeys(t *testing.T) {
 	wantKey := "preferans:g1:payout:a"
 	if wallet.awards[0].key != wantKey {
 		t.Fatalf("award key=%q want %q", wallet.awards[0].key, wantKey)
+	}
+}
+
+func TestFinishedGameDoesNotCapHouseBackedRobotLoss(t *testing.T) {
+	ctx := context.Background()
+	service, wallet, _ := newTestService(nil)
+	engine := preferans.Game{Phase: preferans.PhaseFinished, PoolTarget: 10}
+	// Final points are [-5, +20, -15]. The robot's 15-coin loss exceeds the
+	// 10-coin human stake, but it is house-backed and must not scale down the
+	// second human's valid 20-coin win.
+	engine.Scores[1].Whists[0] = 5
+	engine.Scores[1].Whists[2] = 15
+	record := GameRecord{
+		ID: "house-backed-loss", HostUserID: "a", Started: true, PointsPerCoin: 1,
+		StakeCoins: 10, StakeReserved: [3]bool{true, true, false}, Engine: engine,
+		Players: []Player{
+			{UserID: "a", Name: "A", Kind: PlayerHuman, MaxStakeCoins: 10, Ready: true},
+			{UserID: "b", Name: "B", Kind: PlayerHuman, MaxStakeCoins: 10, Ready: true},
+			{UserID: "robot", Name: "Robot", Kind: PlayerRandom, MaxStakeCoins: 10, Ready: true},
+		},
+		CreatedAt: service.Now(), UpdatedAt: service.Now(),
+	}
+	if err := service.Store.Create(ctx, record); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.settleFinishedGame(ctx, record); err != nil {
+		t.Fatal(err)
+	}
+
+	settled, err := service.Store.Get(ctx, record.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantDeltas := [3]int{-5, 20, -15}
+	if settled.CoinDeltas != wantDeltas {
+		t.Fatalf("coin deltas = %v, want %v", settled.CoinDeltas, wantDeltas)
+	}
+	if len(wallet.awards) != 2 ||
+		wallet.awards[0].amount != 5 ||
+		wallet.awards[1].amount != 30 {
+		t.Fatalf("human payouts = %+v, want stake-adjusted awards 5 and 30", wallet.awards)
 	}
 }
 
@@ -378,6 +509,12 @@ func TestTurnTimerUsesNonceAndAppliesValidatedAWOLMove(t *testing.T) {
 	if len(before.Engine.Auction.History) != 0 {
 		t.Fatal("early timeout must not move")
 	}
+	if len(scheduler.jobs) != 2 ||
+		scheduler.jobs[1].nonce != job.nonce ||
+		!scheduler.jobs[1].dueAt.Equal(job.dueAt) {
+		t.Fatalf("early timeout was not rescheduled for its durable deadline: %+v",
+			scheduler.jobs)
+	}
 
 	now = job.dueAt
 	if err = service.RunTurnTimeout(ctx, record.ID, job.nonce); err != nil {
@@ -390,6 +527,11 @@ func TestTurnTimerUsesNonceAndAppliesValidatedAWOLMove(t *testing.T) {
 	}
 	if after.LastAutoMove == "" {
 		t.Fatal("missing visible auto-move notice")
+	}
+	if after.LastAutoMoveData == nil ||
+		after.LastAutoMoveData.PlayerName != "P1" ||
+		after.LastAutoMoveData.Action.Type != preferans.ActionPass {
+		t.Fatalf("structured automatic move = %+v", after.LastAutoMoveData)
 	}
 	if after.TurnNonce == job.nonce {
 		t.Fatal("turn nonce was not invalidated")

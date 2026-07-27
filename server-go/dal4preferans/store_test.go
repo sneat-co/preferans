@@ -113,6 +113,18 @@ func startedGameRecord(t *testing.T) facade4preferans.GameRecord {
 	if err != nil {
 		t.Fatal(err)
 	}
+	engine.LastDeal = &preferans.DealSummary{
+		Deal:     1,
+		Contract: preferans.GameContract(6, preferans.Spades),
+		Declarer: 0,
+		Reason:   preferans.DealEndAllTricksPlayed,
+	}
+	aiWarning := &facade4preferans.AIWarning{
+		Code:              facade4preferans.AIWarningTransportFailures,
+		Model:             facade4preferans.ModelSonnet,
+		Attempts:          3,
+		TransportFailures: 2,
+	}
 	return facade4preferans.GameRecord{
 		ID:         "reserved-game",
 		HostUserID: "host",
@@ -139,6 +151,7 @@ func startedGameRecord(t *testing.T) facade4preferans.GameRecord {
 		StakeAttempted:     [3]bool{true, false, false},
 		StakeReserved:      [3]bool{true, false, false},
 		Engine:             engine,
+		LastAIWarningData:  aiWarning,
 		Started:            true,
 		Revision:           7,
 		CreatedAt:          time.Date(2026, time.July, 26, 12, 0, 0, 0, time.UTC),

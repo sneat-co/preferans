@@ -56,6 +56,7 @@ func (s *MemoryStore) Update(_ context.Context, gameID string, apply func(*GameR
 
 func cloneRecord(record GameRecord) GameRecord {
 	record.Players = append([]Player(nil), record.Players...)
+	record.InlineInvites = append([]InlineInvite(nil), record.InlineInvites...)
 	for seat, hand := range record.Engine.Hands {
 		record.Engine.Hands[seat] = append([]preferans.Card(nil), hand...)
 	}
@@ -64,5 +65,18 @@ func cloneRecord(record GameRecord) GameRecord {
 	record.Engine.Auction.History = append([]preferans.AuctionCall(nil), record.Engine.Auction.History...)
 	record.Engine.CurrentTrick = append([]preferans.PlayedCard(nil), record.Engine.CurrentTrick...)
 	record.Engine.LastTrick = append([]preferans.PlayedCard(nil), record.Engine.LastTrick...)
+	record.Engine.DealHistory = append([]preferans.DealSummary(nil), record.Engine.DealHistory...)
+	if record.Engine.LastDeal != nil {
+		lastDeal := *record.Engine.LastDeal
+		record.Engine.LastDeal = &lastDeal
+	}
+	if record.LastAIWarningData != nil {
+		lastAIWarning := *record.LastAIWarningData
+		record.LastAIWarningData = &lastAIWarning
+	}
+	if record.LastAutoMoveData != nil {
+		lastAutoMove := *record.LastAutoMoveData
+		record.LastAutoMoveData = &lastAutoMove
+	}
 	return record
 }

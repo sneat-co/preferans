@@ -60,13 +60,12 @@ func (g Game) LegalActions(seat int) []Action {
 
 func (g Game) legalBids(seat int) []Action {
 	actions := []Action{{Type: ActionPass}}
-	if g.Auction.Highest.Valid() && seat == g.Forehand && g.Auction.HighestBidder != seat {
-		actions = append(actions, Action{Type: ActionBid, Contract: g.Auction.Highest})
+	if g.hasBidMisere(seat) && g.Auction.HighestBidder != seat {
+		// Cabal misère is binding. Once another player outbids it with a
+		// nine- or ten-level game, its bidder may not convert to a normal game.
+		return actions
 	}
-	startRank := 0
-	if g.Auction.Highest.Valid() {
-		startRank = g.Auction.Highest.Rank() + 1
-	} else {
+	if !g.Auction.Highest.Valid() {
 		// Sochi progression after consecutive all-pass deals: a seven-level
 		// contract is required after the first, and an eight-level contract
 		// after the second and later consecutive all-pass deals.
@@ -74,20 +73,57 @@ func (g Game) legalBids(seat int) []Action {
 		if minimumLevel > 8 {
 			minimumLevel = 8
 		}
-		startRank = GameContract(minimumLevel, Spades).Rank()
+		actions = append(actions, Action{
+			Type:     ActionBid,
+			Contract: GameContract(minimumLevel, Spades),
+		})
+		// Cabal misère is a separate opening call. It is available at any
+		// auction floor, but only before this player has made a normal bid.
+		if !g.Auction.Called[seat] {
+			actions = append(actions, Action{Type: ActionBid, Contract: Misere})
+		}
+		return actions
 	}
-	for rank := startRank; rank <= GameContract(10, NoTrump).Rank(); rank++ {
-		contract, ok := ContractByRank(rank)
-		if !ok {
-			continue
-		}
-		// A cabal misère may only be the player's first call.
-		if contract.Kind == ContractMisere && g.Auction.Called[seat] {
-			continue
-		}
-		actions = append(actions, Action{Type: ActionBid, Contract: contract})
+
+	highest := g.Auction.Highest
+	if highest.Kind == ContractGame &&
+		seat == g.Forehand &&
+		g.Auction.HighestBidder != seat {
+		// Forehand may hold an opponent's normal game at equality. Misère is
+		// never held at equality.
+		actions = append(actions, Action{Type: ActionBid, Contract: highest})
+	}
+	if next, ok := nextNormalAuctionContract(highest); ok {
+		actions = append(actions, Action{Type: ActionBid, Contract: next})
+	}
+	// A player's first non-pass call may always be Misère while it still
+	// outranks the standing bid. It is not part of the stepwise normal-game
+	// ladder and therefore does not make normal jump bids legal.
+	if !g.Auction.Called[seat] && Misere.Rank() > highest.Rank() {
+		actions = append(actions, Action{Type: ActionBid, Contract: Misere})
 	}
 	return actions
+}
+
+func (g Game) hasBidMisere(seat int) bool {
+	for _, call := range g.Auction.History {
+		if call.Seat == seat &&
+			call.Action.Type == ActionBid &&
+			call.Action.Contract.Kind == ContractMisere {
+			return true
+		}
+	}
+	return false
+}
+
+func nextNormalAuctionContract(highest Contract) (Contract, bool) {
+	for rank := highest.Rank() + 1; rank <= GameContract(10, NoTrump).Rank(); rank++ {
+		contract, ok := ContractByRank(rank)
+		if ok && contract.Kind == ContractGame {
+			return contract, true
+		}
+	}
+	return Contract{}, false
 }
 
 func (g Game) requiredSuit() (Suit, bool) {
