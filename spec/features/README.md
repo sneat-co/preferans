@@ -10,7 +10,7 @@ Feature specifications for the Preferans engine and application facade.
 
 | Feature | Status | Description |
 |---------|--------|-------------|
-| [Preferans rules](preferans-rules/README.md) | Stable | Three-player Sochi rules, scoring, stakes, automation, and lifecycle |
+| [Preferans Rules](preferans-rules/README.md) | Stable | Sneat.Games provides an authoritative three-player Sochi Preferans game whose |
 
 ## Feature Summaries
 
