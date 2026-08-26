@@ -1,6 +1,6 @@
 module github.com/sneat-co/preferans/e2e
 
-go 1.26.0
+go 1.26.1
 
 toolchain go1.27.0
 
