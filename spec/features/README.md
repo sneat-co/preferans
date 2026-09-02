@@ -10,7 +10,7 @@ Feature specifications for the Preferans engine and application facade.
 
 | Feature | Status | Description |
 |---------|--------|-------------|
-| [Preferans Rules](preferans-rules/README.md) | Stable | Sneat.Games provides an authoritative three-player Sochi Preferans game whose |
+| [Preferans Rules](preferans-rules/README.md) | Stable | Sneat.Games provides an authoritative three-player Sochi Preferans game whose rules do not depend on Telegram, a human client, or an AI model. The engine owns every legal transition and score; the facade adds fair Sneat coin stakes, validated robots, timers, and recoverable lifecycle boundaries. |
 
 ## Feature Summaries
 
