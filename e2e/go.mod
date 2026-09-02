@@ -4,7 +4,7 @@ go 1.26.1
 
 toolchain go1.27.0
 
-require chatwright.dev/runtime v0.6.0
+require chatwright.dev/runtime v0.6.1
 
 require (
 	github.com/bots-go-framework/bots-api-telegram v0.15.5 // indirect
