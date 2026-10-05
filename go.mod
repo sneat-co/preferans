@@ -6,7 +6,7 @@ toolchain go1.27.1
 
 require (
 	github.com/dal-go/dalgo v0.80.11
-	github.com/dal-go/record v0.1.3
+	github.com/dal-go/record v0.1.4
 )
 
 require (
