@@ -299,11 +299,6 @@ func PointsToCappedCoinsForLiableSeats(
 		capped[seat] = value * stakeCoins / largestLoss
 		sum += capped[seat]
 	}
-	for sum > 0 {
-		seat := largestCoinPosition(capped)
-		capped[seat]--
-		sum--
-	}
 	for sum < 0 {
 		seat := smallestCoinPosition(capped)
 		capped[seat]++

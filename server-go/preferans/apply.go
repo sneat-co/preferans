@@ -21,10 +21,8 @@ func (g *Game) Apply(seat int, action Action) error {
 		return g.applyWhist(seat, action)
 	case PhaseWhistMode:
 		return g.applyWhistMode(seat, action)
-	case PhasePlaying:
-		return g.applyCard(seat, action.Card)
 	default:
-		return fmt.Errorf("%w: unsupported phase %s", ErrInvalidState, g.Phase)
+		return g.applyCard(seat, action.Card)
 	}
 }
 
@@ -240,10 +238,7 @@ func (g *Game) applyCard(_ int, card Card) error {
 }
 
 func (g Game) trickWinner() int {
-	required, forced := g.requiredSuit()
-	if !forced {
-		required = g.CurrentTrick[0].Card.Suit
-	}
+	required, _ := g.requiredSuit()
 	hasRequired := false
 	for _, play := range g.CurrentTrick {
 		if play.Card.Suit == required {

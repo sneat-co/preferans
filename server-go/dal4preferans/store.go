@@ -50,8 +50,10 @@ func newLegacyGameEntry(gameID string) legacyGameEntry {
 	return record.NewDataWithID(gameID, gameKey(gameID), new(facade4preferans.GameRecord))
 }
 
+var jsonMarshal = json.Marshal
+
 func encodeGame(game facade4preferans.GameRecord) (persistedGameRecord, error) {
-	recordJSON, err := json.Marshal(game)
+	recordJSON, err := jsonMarshal(game)
 	if err != nil {
 		return persistedGameRecord{}, fmt.Errorf("encode preferans game %q: %w", game.ID, err)
 	}

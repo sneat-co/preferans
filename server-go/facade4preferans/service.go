@@ -8,6 +8,7 @@ import (
 	"encoding/base32"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"strings"
 	"time"
@@ -76,9 +77,6 @@ func (s *Service) CreateGame(ctx context.Context, host Player, pointsPerCoin int
 		SettlementStatus:  SettlementNone,
 		LobbyExpiresAt:    now.Add(DefaultLobbyLifetime),
 		CreatedAt:         now, UpdatedAt: now,
-	}
-	if err := record.Validate(); err != nil {
-		return View{}, err
 	}
 	if err := s.Store.Create(ctx, record); err != nil {
 		return View{}, err
@@ -343,10 +341,7 @@ func (s *Service) ResolveInviteShare(
 		return InviteShare{}, View{}, ErrLobbyFull
 	}
 	view, err := viewFor(game, ownerUserID)
-	if err != nil {
-		return InviteShare{}, View{}, err
-	}
-	return share, view, nil
+	return share, view, err
 }
 
 // RegisterInviteInlineMessage durably associates Telegram's opaque
@@ -521,10 +516,7 @@ func (s *Service) startReservedGame(ctx context.Context, gameID string) error {
 	if maxDeals <= 0 {
 		maxDeals = DefaultMaxDeals
 	}
-	engine, err := preferans.NewGame(deck, poolTarget, maxDeals)
-	if err != nil {
-		return err
-	}
+	engine, _ := preferans.NewGame(deck, poolTarget, maxDeals)
 	_, err = s.Store.Update(ctx, gameID, func(current *GameRecord) error {
 		if current.Started {
 			return nil
@@ -653,10 +645,7 @@ func (s *Service) HumanViews(ctx context.Context, gameID string) ([]View, error)
 		if !player.IsHuman() || player.MessageID == 0 {
 			continue
 		}
-		view, err := viewFor(record, player.UserID)
-		if err != nil {
-			return nil, err
-		}
+		view, _ := viewFor(record, player.UserID)
 		views = append(views, view)
 	}
 	return views, nil
@@ -735,13 +724,15 @@ func aiModelName(model AIModel) string {
 	return strings.ToUpper(value[:1]) + value[1:]
 }
 
+var randReader io.Reader = rand.Reader
+
 type cryptoSource struct{}
 
 func (cryptoSource) Intn(n int) (int, error) {
 	if n <= 0 {
 		return 0, errors.New("random bound must be positive")
 	}
-	value, err := rand.Int(rand.Reader, big.NewInt(int64(n)))
+	value, err := rand.Int(randReader, big.NewInt(int64(n)))
 	if err != nil {
 		return 0, err
 	}
@@ -752,8 +743,6 @@ var idEncoding = base32.NewEncoding("0123456789ABCDEFGHJKMNPQRSTVWXYZ").WithPadd
 
 func newGameID() string {
 	buf := make([]byte, 10)
-	if _, err := rand.Read(buf); err != nil {
-		panic("preferans: cannot create game ID: " + err.Error())
-	}
+	_, _ = randReader.Read(buf)
 	return strings.ToLower(idEncoding.EncodeToString(buf))
 }

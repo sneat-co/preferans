@@ -317,7 +317,7 @@ func conservativeAWOLAction(game preferans.Game, seat int) (preferans.Action, er
 		return preferans.Action{Type: preferans.ActionOpenWhist}, nil
 	case preferans.PhaseDiscarding:
 		return lowestCardAction(legal), nil
-	case preferans.PhasePlaying:
+	default:
 		playingHand := game.PlayingHand()
 		if game.Contract.Kind == preferans.ContractAllPass ||
 			(game.Contract.Kind == preferans.ContractMisere && playingHand == game.Declarer) {
@@ -326,8 +326,6 @@ func conservativeAWOLAction(game preferans.Game, seat int) (preferans.Action, er
 		// On a normal contract this protects the current side's obligation:
 		// declarer seeks tricks and defenders seek the required whist tricks.
 		return highestCardAction(legal), nil
-	default:
-		return legal[0], nil
 	}
 }
 

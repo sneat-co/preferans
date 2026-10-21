@@ -1,0 +1,199 @@
+name: Preferans CI
+
+on:
+  workflow_dispatch:
+    inputs:
+      sneat_bots_ref:
+        description: sneat-bots branch, tag, or SHA for the E2E host build
+        required: false
+        default: main
+        type: string
+      sneat_go_ref:
+        description: sneat-go branch, tag, or SHA for the E2E host build
+        required: false
+        default: main
+        type: string
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/ci.yml'
+      - 'e2e/**'
+      - 'go.*'
+      - 'server-go/**'
+  pull_request:
+    branches: ['**']
+    paths:
+      - '.github/workflows/ci.yml'
+      - 'e2e/**'
+      - 'go.*'
+      - 'server-go/**'
+
+concurrency:
+  group: preferans-ci-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  engine-and-facade:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - run: go vet ./...
+      - name: Run tests with coverage
+        run: go test -race -cover ./... | tee test.log
+      - name: Verify 100% statement test coverage
+        run: |
+          if grep -E 'coverage: [0-9.]+%' test.log | grep -v '100.0%'; then
+            echo "::error::Not all packages achieved 100% statement test coverage!"
+            exit 1
+          fi
+
+  telegram-e2e:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    env:
+      GOPRIVATE: github.com/sneat-co
+    steps:
+      - name: Checkout Preferans
+        uses: actions/checkout@v7
+      - name: Resolve paired dependency revisions
+        id: dependencies
+        # Coordinated changes declare exact **sneat-bots-PR** and
+        # **sneat-go-PR** lines in the Preferans PR body. The synthetic merge refs
+        # keep this gate atomic without following mutable feature branches.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MANUAL_SNEAT_BOTS_REF: ${{ inputs.sneat_bots_ref }}
+          MANUAL_SNEAT_GO_REF: ${{ inputs.sneat_go_ref }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          sneat_bots_ref=main
+          sneat_go_ref=main
+          sneat_bots_pr=
+          sneat_go_pr=
+          pull_request_body=
+
+          case "${GITHUB_EVENT_NAME}" in
+            workflow_dispatch)
+              for ref in "${MANUAL_SNEAT_BOTS_REF}" "${MANUAL_SNEAT_GO_REF}"; do
+                if [[ "${ref}" == *$'\n'* || "${ref}" == *$'\r'* ]]; then
+                  echo "Dependency refs must each be a single line" >&2
+                  exit 1
+                fi
+              done
+              sneat_bots_ref="${MANUAL_SNEAT_BOTS_REF:-main}"
+              sneat_go_ref="${MANUAL_SNEAT_GO_REF:-main}"
+              ;;
+            pull_request)
+              pull_request_body="$(jq -r '.pull_request.body // ""' "${GITHUB_EVENT_PATH}")"
+              ;;
+            push)
+              pull_request_body="$(
+                gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls" \
+                  --jq '[.[] | select(.merged_at != null)] | sort_by(.merged_at) | last | .body // ""'
+              )"
+              ;;
+          esac
+
+          bots_regex='^[[:space:]]*\*\*sneat-bots-PR\*\*:[[:space:]]*https://github\.com/sneat-co/sneat-bots/pull/([0-9]+)[[:space:]]*$'
+          host_regex='^[[:space:]]*\*\*sneat-go-PR\*\*:[[:space:]]*https://github\.com/sneat-co/sneat-go/pull/([0-9]+)[[:space:]]*$'
+          while IFS= read -r line; do
+            line="${line%$'\r'}"
+            if [[ "${line}" =~ ${bots_regex} ]]; then
+              if [[ -n "${sneat_bots_pr}" ]]; then
+                echo "The PR body contains more than one **sneat-bots-PR** directive" >&2
+                exit 1
+              fi
+              sneat_bots_pr="${BASH_REMATCH[1]}"
+            fi
+            if [[ "${line}" =~ ${host_regex} ]]; then
+              if [[ -n "${sneat_go_pr}" ]]; then
+                echo "The PR body contains more than one **sneat-go-PR** directive" >&2
+                exit 1
+              fi
+              sneat_go_pr="${BASH_REMATCH[1]}"
+            fi
+          done <<< "${pull_request_body}"
+
+          if [[ -n "${sneat_bots_pr}" ]]; then
+            sneat_bots_ref="refs/pull/${sneat_bots_pr}/merge"
+          fi
+          if [[ -n "${sneat_go_pr}" ]]; then
+            sneat_go_ref="refs/pull/${sneat_go_pr}/merge"
+          fi
+
+          {
+            echo "sneat_bots_ref=${sneat_bots_ref}"
+            echo "sneat_go_ref=${sneat_go_ref}"
+            echo "sneat_bots_pr=${sneat_bots_pr}"
+            echo "sneat_go_pr=${sneat_go_pr}"
+          } >> "${GITHUB_OUTPUT}"
+          {
+            echo "Sneat-bots ref: \`${sneat_bots_ref}\`"
+            echo "Sneat-Go ref: \`${sneat_go_ref}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
+      - name: Checkout Sneat-bots
+        uses: actions/checkout@v7
+        with:
+          repository: sneat-co/sneat-bots
+          ref: ${{ steps.dependencies.outputs.sneat_bots_ref }}
+          path: deps/sneat-bots
+          token: ${{ secrets.SNEAT_CI_READWRITE_TOKEN }}
+          fetch-depth: 0
+      - name: Checkout Sneat-Go
+        uses: actions/checkout@v7
+        with:
+          repository: sneat-co/sneat-go
+          ref: ${{ steps.dependencies.outputs.sneat_go_ref }}
+          path: deps/sneat-go
+          token: ${{ secrets.SNEAT_CI_READWRITE_TOKEN }}
+          fetch-depth: 0
+      - name: Verify linked PRs target current main
+        if: steps.dependencies.outputs.sneat_bots_pr != '' || steps.dependencies.outputs.sneat_go_pr != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "${{ steps.dependencies.outputs.sneat_bots_pr }}" ]]; then
+            bots_parent="$(git -C deps/sneat-bots rev-parse HEAD^1)"
+            bots_main="$(git -C deps/sneat-bots rev-parse refs/remotes/origin/main)"
+            if [[ "${bots_parent}" != "${bots_main}" ]]; then
+              echo "Linked Sneat-bots PR does not target current main" >&2
+              exit 1
+            fi
+          fi
+          if [[ -n "${{ steps.dependencies.outputs.sneat_go_pr }}" ]]; then
+            host_parent="$(git -C deps/sneat-go rev-parse HEAD^1)"
+            host_main="$(git -C deps/sneat-go rev-parse refs/remotes/origin/main)"
+            if [[ "${host_parent}" != "${host_main}" ]]; then
+              echo "Linked Sneat-Go PR does not target current main" >&2
+              exit 1
+            fi
+          fi
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            e2e/go.sum
+            deps/sneat-bots/go.sum
+            deps/sneat-go/go.sum
+      - name: Authenticate private Go modules
+        env:
+          GH_TOKEN: ${{ secrets.SNEAT_CI_READWRITE_TOKEN }}
+        run: git config --global url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "https://github.com/"
+      - name: Run production-shaped Telegram journeys
+        working-directory: e2e
+        env:
+          SNEAT_BOTS_DIR: ${{ github.workspace }}/deps/sneat-bots
+          SNEAT_GO_DIR: ${{ github.workspace }}/deps/sneat-go
+        run: go test -count=1 -v ./...
