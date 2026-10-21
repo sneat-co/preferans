@@ -190,7 +190,7 @@ jobs:
       - name: Authenticate private Go modules
         env:
           GH_TOKEN: ${{ secrets.SNEAT_CI_READWRITE_TOKEN }}
-        run: git config --global url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "https://github.com/"
+        run: git config --global url."https://x-access-token:${GH_TOKEN}@github.com/sneat-co/".insteadOf "https://github.com/sneat-co/"
       - name: Run production-shaped Telegram journeys
         working-directory: e2e
         env:
