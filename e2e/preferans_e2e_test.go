@@ -236,12 +236,8 @@ func buildSneatChatwrightServer(t *testing.T) string {
 		workDir := t.TempDir()
 		workFile = filepath.Join(workDir, "go.work")
 		paths := []string{
-			repositoryDir(t, "", "bots-go-framework", "bots-api-telegram"),
-			repositoryDir(t, "", "bots-go-framework", "bots-go-core"),
-			repositoryDir(t, "", "bots-go-framework", "bots-fw"),
-			repositoryDir(t, "", "bots-go-framework", "bots-fw-telegram"),
-			repositoryDir(t, "", "sneat-co", "sneat-bots"),
 			preferansRepositoryDir(t),
+			repositoryDir(t, "SNEAT_BOTS_DIR", "sneat-co", "sneat-bots"),
 			sneatGoDir,
 		}
 		args := append([]string{"work", "init"}, paths...)
