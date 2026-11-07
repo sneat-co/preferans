@@ -5,7 +5,7 @@ package dal4preferans
 
 import (
 	"context"
-	"encoding/json"
+	json "encoding/json/v2"
 	"fmt"
 
 	"github.com/dal-go/dalgo/dal"
@@ -50,7 +50,7 @@ func newLegacyGameEntry(gameID string) legacyGameEntry {
 	return record.NewDataWithID(gameID, gameKey(gameID), new(facade4preferans.GameRecord))
 }
 
-var jsonMarshal = json.Marshal
+var jsonMarshal = func(v any) ([]byte, error) { return json.Marshal(v) }
 
 func encodeGame(game facade4preferans.GameRecord) (persistedGameRecord, error) {
 	recordJSON, err := jsonMarshal(game)

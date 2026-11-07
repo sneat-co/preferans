@@ -4,7 +4,7 @@ package dal4preferans
 
 import (
 	"context"
-	"encoding/json"
+	json "encoding/json/v2"
 	"reflect"
 	"testing"
 	"time"
