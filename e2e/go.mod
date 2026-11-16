@@ -2,7 +2,7 @@ module github.com/sneat-co/preferans/e2e
 
 go 1.27.0
 
-toolchain go1.27.3
+toolchain go1.27.4
 
 require chatwright.dev/runtime v0.10.0
 

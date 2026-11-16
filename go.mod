@@ -2,7 +2,7 @@ module github.com/sneat-co/preferans
 
 go 1.26.0
 
-toolchain go1.27.3
+toolchain go1.27.4
 
 require (
 	github.com/dal-go/dalgo v0.102.1
