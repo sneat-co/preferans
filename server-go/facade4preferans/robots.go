@@ -4,7 +4,8 @@ package facade4preferans
 
 import (
 	"context"
-	"encoding/json"
+	jsonv1 "encoding/json"
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"strings"
@@ -203,7 +204,7 @@ func parseAIAction(response string) (string, error) {
 	var payload struct {
 		Action string `json:"action"`
 	}
-	if err := json.Unmarshal([]byte(text), &payload); err != nil {
+	if err := json.Unmarshal([]byte(text), &payload, jsonv1.DefaultOptionsV1()); err != nil {
 		return "", fmt.Errorf("response must be JSON with one action field: %v", err)
 	}
 	if strings.TrimSpace(payload.Action) == "" {
