@@ -215,7 +215,7 @@ func TestContract(t *testing.T) {
 	assert.True(t, ok)
 	assert.Equal(t, c6s, next)
 
-	next, ok = NextContract(c10n)
+	_, ok = NextContract(c10n)
 	assert.False(t, ok)
 
 	next, ok = NextContract(c6s)
