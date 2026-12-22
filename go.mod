@@ -5,13 +5,13 @@ go 1.27.0
 toolchain go1.27.5
 
 require (
-	github.com/dal-go/dalgo v0.105.0
+	github.com/dal-go/dalgo v0.105.5
 	github.com/dal-go/record v0.1.6-0.20261201094123-a7001b3b931a
 	github.com/stretchr/testify v1.12.1
 )
 
 require (
-	github.com/RoaringBitmap/roaring/v2 v2.32.1 // indirect
+	github.com/RoaringBitmap/roaring/v2 v2.34.0 // indirect
 	github.com/bits-and-blooms/bitset v1.29.0 // indirect
 	github.com/mschoch/smat v0.2.0 // indirect
 	github.com/strongo/random v0.0.3 // indirect
